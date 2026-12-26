@@ -25,7 +25,7 @@ func TestRecoveryExpiresDuringHeartbeatOutage(t *testing.T) {
 	var listed, beats atomic.Int32
 	gw.recoveryFn = func(path string, _ []byte) (int, any) {
 		if path == "/takeover" {
-			task.LeaseExpiresAt = time.Now().Add(80 * time.Millisecond)
+			task.LeaseExpiresAt = now.Add(80 * time.Millisecond)
 			return 200, task
 		}
 		if listed.Add(1) > 1 {
@@ -42,7 +42,9 @@ func TestRecoveryExpiresDuringHeartbeatOutage(t *testing.T) {
 	expired := make(chan struct{})
 	rt, _ := newTestRuntime(t, gw, &testHandler{}, func(c *RuntimeConfig) {
 		c.Concurrency = 1
-		c.Now = time.Now
+		// Start the 80ms expiry timer from the acknowledged server time.
+		// HTTP scheduling latency must not exhaust the test lease before takeover.
+		c.Now = func() time.Time { return now }
 		c.Recover = func(ctx context.Context, _ Job) Outcome { <-ctx.Done(); close(expired); return Outcome{Category: "ok"} }
 	})
 	run := startRun(t, rt)
@@ -116,6 +118,11 @@ func TestRecoveryOnlyAfterRenew(t *testing.T) {
 			cfg.Now = time.Now
 			cfg.Concurrency = 1
 			cfg.Recover = func(ctx context.Context, j Job) Outcome {
+				select {
+				case <-j.Cancellation():
+				default:
+					t.Error("early cancellation lost")
+				}
 				if !j.CancelRequested() || beats.Load() == 0 || j.Generation != 2 {
 					t.Error("did not read current cancellation")
 				}

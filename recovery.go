@@ -72,12 +72,42 @@ func (r *Runtime) recoverPage(ctx context.Context, d ReadyDestination, after str
 
 // CancelRequested distinguishes user intent from lease loss. Recovery-aware
 // handlers must reconcile cancellation with the upstream outcome.
-func (j Job) CancelRequested() bool { return j.cancelRequested != nil && j.cancelRequested() }
+func (j Job) CancelRequested() bool {
+	select {
+	case <-j.cancellation:
+		return true
+	default:
+		return false
+	}
+}
+
+// Cancellation closes once on user intent. Loss of authority cancels the handler context instead.
+func (j Job) Cancellation() <-chan struct{} { return j.cancellation }
+
+// Called under Runtime.mu, including before the handler starts.
+func (at *activeTask) requestCancel() {
+	select {
+	case <-at.signal():
+	default:
+		close(at.intent)
+	}
+}
+func (at *activeTask) signal() <-chan struct{} {
+	if at.intent == nil {
+		at.intent = make(chan struct{})
+	}
+	return at.intent
+}
+func (r *Runtime) cancellation(at *activeTask) <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return at.signal()
+}
 
 // CheckLease refreshes authority immediately before starting a side effect.
 func (j Job) CheckLease(ctx context.Context) bool { return j.check != nil && j.check(ctx) }
 func (r *Runtime) monitoredJob(task ClaimedTask, at *activeTask) Job {
-	return Job{ClaimedTask: task, cancelRequested: func() bool { r.mu.Lock(); defer r.mu.Unlock(); return at.cancelRequested },
+	return Job{ClaimedTask: task, cancellation: r.cancellation(at),
 		check: func(ctx context.Context) bool {
 			if ctx.Err() != nil {
 				return false
