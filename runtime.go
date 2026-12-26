@@ -36,6 +36,8 @@ type Outcome struct {
 
 // Job is a confirmed-started task handed to Handler.Handle.
 type Job struct {
+	cancelRequested func() bool
+	check           func(context.Context) bool
 	ClaimedTask
 }
 
@@ -87,6 +89,7 @@ type EvidenceStore interface {
 // RuntimeConfig configures a Runtime. Client, InstanceID, Concurrency and the
 // Handler are required; the remaining fields have documented defaults.
 type RuntimeConfig struct {
+	Recover            func(context.Context, Job) Outcome // opt in to reconciliation without local evidence
 	Client             *Client
 	InstanceID         string
 	Concurrency        int           // local execution slots, > 0
@@ -139,10 +142,14 @@ type activeTask struct {
 	started         bool
 	leaseLost       bool
 	cancelRequested bool
+	expiry          *time.Timer
 }
 
 // NewRuntime validates cfg, applies defaults and returns a Runtime.
 func NewRuntime(cfg RuntimeConfig, handler Handler) (*Runtime, error) {
+	if cfg.Recover != nil && cfg.Evidence != nil {
+		return nil, errors.New("mcpworker: select either remote recovery or local evidence")
+	}
 	if cfg.Client == nil {
 		return nil, errors.New("mcpworker: RuntimeConfig.Client is required")
 	}
@@ -476,6 +483,7 @@ func (r *Runtime) notifySlot() {
 
 func (r *Runtime) claimLoop(ctx context.Context) {
 	b := newBackoff(r.cfg.PollBackoff, r.cfg.MaxBackoff)
+	cursors := make(map[ReadyDestination]string)
 	var pending *ClaimRequest
 	for {
 		if ctx.Err() != nil {
@@ -492,6 +500,20 @@ func (r *Runtime) claimLoop(ctx context.Context) {
 				case <-r.slotCh:
 				}
 				continue
+			}
+			if r.cfg.Recover != nil {
+				for _, d := range dests {
+					next, err := r.recoverPage(ctx, d, cursors[d])
+					if err != nil {
+						r.log("recovery scan failed")
+						continue
+					}
+					cursors[d] = next
+				}
+				free = r.freeSlots()
+				if free == 0 || ctx.Err() != nil {
+					continue
+				}
 			}
 			pending = &ClaimRequest{
 				InstanceID:   r.cfg.InstanceID,
@@ -523,15 +545,15 @@ func (r *Runtime) claimLoop(ctx context.Context) {
 			continue
 		}
 		b.reset()
-		r.dispatchClaimed(resp.Items)
+		r.dispatchClaimed(resp.Items, false)
 	}
 }
 
-func (r *Runtime) dispatchClaimed(items []ClaimedTask) {
+func (r *Runtime) dispatchClaimed(items []ClaimedTask, recovery bool) {
 	for _, task := range items {
 		r.mu.Lock()
 		rd, ok := r.ready[task.Destination]
-		match := ok && rd.Revision == task.DefinitionRevision
+		match := ok && r.acceptRevisionLocked(rd, task.DefinitionRevision)
 		accepted := false
 		if match && r.inFlight < r.cfg.Concurrency {
 			r.inFlight++
@@ -550,7 +572,7 @@ func (r *Runtime) dispatchClaimed(items []ClaimedTask) {
 			r.log("claim item %s exceeds local capacity; not starting", task.TaskID)
 			continue
 		}
-		go r.runTask(task)
+		go r.runTask(task, recovery)
 	}
 }
 
@@ -566,7 +588,7 @@ func (r *Runtime) taskFinished() {
 
 // ---------- task lifecycle ----------
 
-func (r *Runtime) runTask(task ClaimedTask) {
+func (r *Runtime) runTask(task ClaimedTask, recovery bool) {
 	defer r.taskFinished()
 	taskCtx, cancelTask := context.WithCancel(r.lifeCtx)
 	defer cancelTask()
@@ -576,10 +598,17 @@ func (r *Runtime) runTask(task ClaimedTask) {
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
+		if at.expiry != nil {
+			at.expiry.Stop()
+		}
 		delete(r.active, task.TaskID)
 		r.mu.Unlock()
 	}()
 
+	if recovery {
+		r.runMonitored(taskCtx, at, r.monitoredJob(task, at), true)
+		return
+	}
 	// 1. Confirm start before any side effect. Retries reuse the same request
 	// id and content because Start is idempotent per request id.
 	startReq := StartRequest{
@@ -633,6 +662,12 @@ func (r *Runtime) runTask(task ClaimedTask) {
 		defer cancelDeadline()
 	}
 
+	if r.cfg.Recover != nil {
+		task.StartedAt = &startResp.StartedAt
+		task.ExecutionDeadlineAt = deadline
+		r.runMonitored(handleCtx, at, r.monitoredJob(task, at), false)
+		return
+	}
 	// 2. Optional evidence gate. A Started/Done/Conflict record forbids
 	// calling Handle again.
 	evidence := r.cfg.Evidence
@@ -732,7 +767,10 @@ func (r *Runtime) submitComplete(at *activeTask, outcome Outcome) {
 	}
 	b := newBackoff(r.cfg.PollBackoff, r.cfg.MaxBackoff)
 	for {
-		if r.lifeCtx.Err() != nil {
+		r.mu.Lock()
+		lost = at.leaseLost
+		r.mu.Unlock()
+		if r.lifeCtx.Err() != nil || lost {
 			return
 		}
 		resp, err := r.client.Complete(r.lifeCtx, req)
@@ -817,7 +855,12 @@ func (r *Runtime) heartbeatOnce(ctx context.Context) {
 		return
 	}
 	items := make([]HeartbeatItem, 0, len(r.active))
+	generations := make(map[string]int64, len(r.active))
 	for _, at := range r.active {
+		if r.cfg.Recover != nil && !at.started {
+			continue
+		}
+		generations[at.task.TaskID] = at.task.Generation
 		items = append(items, HeartbeatItem{
 			TaskID:     at.task.TaskID,
 			Generation: at.task.Generation,
@@ -842,22 +885,28 @@ func (r *Runtime) heartbeatOnce(ctx context.Context) {
 			continue
 		}
 		for _, res := range resp.Results {
-			r.applyHeartbeatResult(res)
+			r.applyHeartbeatResult(res, generations[res.TaskID])
 		}
 	}
 }
 
-func (r *Runtime) applyHeartbeatResult(res HeartbeatResult) {
+func (r *Runtime) applyHeartbeatResult(res HeartbeatResult, generation int64) {
 	r.mu.Lock()
 	at := r.active[res.TaskID]
-	if at == nil {
+	if at == nil || at.task.Generation != generation || at.leaseLost {
 		r.mu.Unlock()
 		return
 	}
 	var cancel context.CancelFunc
 	lostLease := false
 	switch {
-	case res.Cancelled || res.Code == "cancelled":
+	case r.cfg.Recover != nil && res.OK:
+		at.cancelRequested = at.cancelRequested || res.Cancelled
+		if res.LeaseExpiresAt != nil && (at.expiry == nil || res.LeaseExpiresAt.After(at.task.LeaseExpiresAt)) {
+			at.task.LeaseExpiresAt = *res.LeaseExpiresAt
+			r.armExpiry(at)
+		}
+	case r.cfg.Recover == nil && (res.Cancelled || res.Code == "cancelled"):
 		at.cancelRequested = true
 		cancel = at.cancel
 	case !res.OK:

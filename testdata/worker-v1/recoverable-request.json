@@ -1,0 +1,7 @@
+{
+  "instanceId": "worker-b",
+  "destination": "cinema-http",
+  "revision": 7,
+  "after": "",
+  "limit": 1
+}

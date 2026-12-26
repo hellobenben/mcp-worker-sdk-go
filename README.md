@@ -4,9 +4,7 @@
 
 ## 安装
 
-```sh
-go get github.com/hellobenben/mcp-worker-sdk-go@v0.1.0
-```
+在使用方执行 `go get github.com/hellobenben/mcp-worker-sdk-go@<提交或版本>`，提交 go.mod 和 go.sum。v0.1.0 不含本版接管回调。跨仓联调可用 `go work init . <SDK工作树路径>`，已有工作区则执行 `go work use <SDK工作树路径>`。
 
 ```go
 import mcpworker "github.com/hellobenben/mcp-worker-sdk-go"
@@ -14,7 +12,7 @@ import mcpworker "github.com/hellobenben/mcp-worker-sdk-go"
 
 ## Client
 
-`mcpworker.NewClient(Config{BaseURL, Token, InstanceID, HTTPClient, Now, RequestTimeout, UserAgent})` 返回显式操作：`FetchConfig`、`ReportReady`、`Claim`、`Start`、`Heartbeat`、`Takeover`、`Complete`、`ClaimOperation`、`CompleteOperation`。请求带 Bearer 令牌与 `X-Request-ID`，不跟随重定向，响应上限 8 MiB。协议错误解析为 `*mcpworker.Error`（`Status/Code/Message/RequestID`），`Retryable` 仅对 429、5xx 与传输错误为真。显式调用方须在第一次请求前设置并保留 RequestID 和完整请求，响应不明时原样重试。留空由客户端生成单次请求号。Runtime 会在重试期间保留原空闲量和目的地修订，过期或失权的领取不能开工。
+`mcpworker.NewClient(Config{BaseURL, Token, InstanceID, HTTPClient, Now, RequestTimeout, UserAgent})` 返回显式操作：`FetchConfig`、`ReportReady`、`Claim`、`Start`、`Heartbeat`、`Recoverable`、`Takeover`、`Complete`、`ClaimOperation`、`CompleteOperation`。请求带 Bearer 令牌与 `X-Request-ID`，不跟随重定向，响应上限 8 MiB。协议错误解析为 `*mcpworker.Error`（`Status/Code/Message/RequestID`），`Retryable` 仅对 429、5xx 与传输错误为真。显式调用方须在第一次请求前设置并保留 RequestID 和完整请求，响应不明时原样重试。留空由客户端生成单次请求号。Runtime 会在重试期间保留原空闲量和目的地修订，过期或失权的领取不能开工。
 
 业务目录注册单独使用指向 Admin 的 Client，调用 `Register(ctx, destination, registrationToken, Registration{Generation, Tools})`。注册令牌只能用于指定目的地，禁止复用运行令牌。同代次重发须保留相同目录，更改目录时增加代次。注册成功后仍需通过运行端拉取配置、上报已加载版本并确认就绪。长任务可直接使用 Client 管理租约，在本地持久化任务关联和终态，收到确认后再标记已发布。
 
@@ -34,3 +32,7 @@ import mcpworker "github.com/hellobenben/mcp-worker-sdk-go"
 - 支持：Gateway Worker API v1 的全部操作、长轮询退避、多目的地单实例、限时停机、批量续租。
 - 恢复责任：SDK 不会重跑结果不明的业务。需要「外部副作用至多一次」的处理器应注入 `EvidenceStore`：`Begin` 在调用前记录 `started`，`Finish` 记录冻结结果，Gateway 确认释放后 `Confirm`。结果落库失败时只提交 `review_required`，保留原占用和启动记录，等待核对。查到 `done` 只补交原结果；查到 `started` 无结果提交 `review_required` 等待核对；指纹冲突不执行。`EvidenceStore` 的持久化与权限由使用方实现。
 - 凭据与任务参数不写入日志。
+
+## 空白副本核对
+
+Client.Recoverable 按就绪目的地、修订、After 游标及 Limit 查询，仅返回元数据。Takeover 须原样传回 WorkerID 和 Generation。RuntimeConfig.Recover 仅用于无本地 Evidence 的执行器，复用本机执行槽、心跳和停机上限。接管后先心跳再执行 Recover，绝不 Start。首次 Handle 和 Recover 均通过 Job.CancelRequested 读取取消意图，通过 Job.CheckLease 在外调前重新确认权限。租约到期和撤权取消上下文。核对回调自行限制原调用的等待窗口，不得重发。未设置 Recover 的执行器保持原行为。
