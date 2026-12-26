@@ -28,6 +28,7 @@ type stubGateway struct {
 	req []recordedRequest
 	srv *httptest.Server
 
+	recoveryFn  func(string, []byte) (int, any)
 	configFn    func(since int64) (int, any)
 	readyFn     func(ReadyReport) (int, any)
 	claimFn     func(ClaimRequest) (int, any)
@@ -137,6 +138,9 @@ func (g *stubGateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	path := strings.TrimPrefix(r.URL.Path, workerPrefixPath)
 	switch {
+	case (path == "/takeover" || path == "/recoverable") && g.recoveryFn != nil:
+		status, v := g.recoveryFn(path, body)
+		writeJSON(w, status, v)
 	case r.Method == http.MethodGet && path == "/config":
 		var since int64
 		if s := r.URL.Query().Get("since"); s != "" {

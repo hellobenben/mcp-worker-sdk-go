@@ -1,0 +1,14 @@
+{
+  "items": [
+    {
+      "taskId": "task-1",
+      "destination": "cinema-http",
+      "workerId": "worker-a",
+      "generation": 1,
+      "definitionRevision": 7,
+      "cancelled": true,
+      "executionDeadlineAt": "2026-12-25T10:30:01Z"
+    }
+  ],
+  "next": "task-1"
+}
