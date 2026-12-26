@@ -1,0 +1,12 @@
+{
+  "operation": {
+    "operationId": "op-1",
+    "kind": "sync",
+    "sourceId": "s1",
+    "destination": "cinema-http",
+    "sourceRevision": 3,
+    "requestSeq": 2,
+    "source": {"kind": "openapi", "namespace": "cinema", "name": "Cinema", "fetchUrl": "https://docs.example.test/openapi.json", "baseUrl": "https://api.example.test", "serverUrl": ""},
+    "credentials": []
+  }
+}

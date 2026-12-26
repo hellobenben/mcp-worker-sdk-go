@@ -1,0 +1,30 @@
+{
+  "items": [
+    {
+      "taskId": "task-1",
+      "destination": "cinema-http",
+      "generation": 1,
+      "leaseId": "lease-1",
+      "leaseExpiresAt": "2026-12-25T10:00:30Z",
+      "definitionRevision": 7,
+      "queueExpiresAt": "2026-12-25T10:05:00Z",
+      "executionDeadlineAt": "2026-12-25T10:30:00Z",
+      "input": {
+        "arguments": {"id": "42"},
+        "context": {
+          "route": "cinema",
+          "grantId": "g1",
+          "headers": {"X-User-Id": "u1"}
+        },
+        "tool": {
+          "name": "cinema_getUser",
+          "upstreamName": "getUser",
+          "method": "GET",
+          "path": "/users/{id}",
+          "baseUrl": "https://api.example.test",
+          "operationId": "getUser"
+        }
+      }
+    }
+  ]
+}

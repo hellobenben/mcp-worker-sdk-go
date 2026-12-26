@@ -1,0 +1,77 @@
+{
+  "revision": 7,
+  "fullRequired": false,
+  "destinations": [
+    {
+      "destination": "cinema-http",
+      "revision": 7,
+      "removed": false,
+      "enabled": true,
+      "protocol": "http",
+      "sourceId": "s1",
+      "source": {
+        "kind": "openapi",
+        "namespace": "cinema",
+        "name": "Cinema",
+        "fetchUrl": "https://docs.example.test/openapi.json",
+        "baseUrl": "https://api.example.test",
+        "serverUrl": ""
+      },
+      "tools": [
+        {
+          "name": "cinema_getUser",
+          "upstreamName": "getUser",
+          "description": "Get one user",
+          "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}},
+          "method": "GET",
+          "path": "/users/{id}",
+          "baseUrl": "https://api.example.test",
+          "operationId": "getUser"
+        }
+      ],
+      "credentials": [
+        {
+          "id": "c1",
+          "kind": "bearer",
+          "name": "api-key",
+          "injectAt": "header",
+          "injectKey": "Authorization",
+          "valueFrom": "secret",
+          "fromHeader": "",
+          "value": "Bearer example-placeholder"
+        }
+      ],
+      "limits": {"maxBodyBytes": 1048576, "requestTimeoutMs": 30000}
+    },
+    {
+      "destination": "remote-mcp",
+      "revision": 5,
+      "removed": false,
+      "enabled": true,
+      "protocol": "mcp",
+      "sourceId": "s2",
+      "source": {
+        "kind": "mcp",
+        "namespace": "remote",
+        "name": "Remote",
+        "fetchUrl": "",
+        "baseUrl": "",
+        "serverUrl": "https://mcp.example.test/rpc"
+      },
+      "tools": [
+        {
+          "name": "remote_listFilms",
+          "upstreamName": "listFilms",
+          "description": "List films",
+          "inputSchema": {"type": "object"},
+          "method": "",
+          "path": "",
+          "baseUrl": "",
+          "operationId": ""
+        }
+      ],
+      "credentials": [],
+      "limits": {"maxBodyBytes": 1048576, "requestTimeoutMs": 30000}
+    }
+  ]
+}

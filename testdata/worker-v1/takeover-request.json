@@ -1,0 +1,1 @@
+{"instanceId": "worker-b", "taskId": "task-1", "requestId": "takeover-1", "evidence": {"observed": "started_no_result", "workerId": "worker-a", "generation": 1}}

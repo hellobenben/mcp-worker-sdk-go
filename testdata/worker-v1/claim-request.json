@@ -1,0 +1,7 @@
+{
+  "instanceId": "worker-a",
+  "requestId": "claim-1",
+  "freeSlots": 4,
+  "destinations": [{"destination": "cinema-http", "revision": 7}],
+  "waitMs": 20000
+}

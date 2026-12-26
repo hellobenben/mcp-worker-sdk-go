@@ -1,0 +1,10 @@
+{
+  "instanceId": "worker-a",
+  "status": "succeeded",
+  "catalog": {
+    "tools": [
+      {"name": "cinema_getUser", "upstreamName": "getUser", "description": "Get one user", "inputSchema": {"type": "object"}, "method": "GET", "path": "/users/{id}", "baseUrl": "https://api.example.test", "operationId": "getUser", "tags": []}
+    ]
+  },
+  "error": ""
+}
