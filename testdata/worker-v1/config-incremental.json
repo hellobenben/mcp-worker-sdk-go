@@ -1,0 +1,25 @@
+{
+  "revision": 8,
+  "fullRequired": false,
+  "destinations": [
+    {
+      "destination": "cinema-http",
+      "revision": 8,
+      "removed": false,
+      "enabled": true,
+      "protocol": "http",
+      "sourceId": "s1",
+      "source": {
+        "kind": "openapi",
+        "namespace": "cinema",
+        "name": "Cinema",
+        "fetchUrl": "https://docs.example.test/openapi.json",
+        "baseUrl": "https://api.example.test",
+        "serverUrl": ""
+      },
+      "tools": [],
+      "credentials": [],
+      "limits": {"maxBodyBytes": 1048576, "requestTimeoutMs": 30000}
+    }
+  ]
+}

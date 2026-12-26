@@ -1,0 +1,10 @@
+{
+  "instanceId": "worker-a",
+  "taskId": "task-1",
+  "generation": 1,
+  "leaseId": "lease-1",
+  "requestId": "complete-1",
+  "category": "ok",
+  "output": {"content": [{"type": "text", "text": "{\"id\":42}"}], "isError": false},
+  "message": ""
+}

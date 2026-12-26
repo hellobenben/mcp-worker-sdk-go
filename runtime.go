@@ -1,0 +1,1000 @@
+package mcpworker
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"sort"
+	"strconv"
+	"sync"
+	"time"
+)
+
+const (
+	categoryOK             = "ok"
+	categoryError          = "error"
+	categoryCrash          = "crash"
+	categoryCancelled      = "cancelled"
+	categoryReviewRequired = "review_required"
+
+	maxHeartbeatBatch   = 256
+	evidenceCallTimeout = 5 * time.Second
+	loopStopGrace       = 200 * time.Millisecond
+	heartbeatStopGrace  = 100 * time.Millisecond
+)
+
+// Outcome is the result of handling one task.
+type Outcome struct {
+	Category string          // ok|error|crash|cancelled|review_required
+	Output   json.RawMessage // optional MCP-style tool result
+	Message  string
+}
+
+// Job is a confirmed-started task handed to Handler.Handle.
+type Job struct {
+	ClaimedTask
+}
+
+// Handler is implemented by the worker process. Handle may be called
+// concurrently up to RuntimeConfig.Concurrency, and ApplyConfig may run while
+// Handle is executing for in-flight tasks; implementations must be safe for
+// concurrent use. Implementations must not log task inputs or credentials.
+type Handler interface {
+	// ApplyConfig receives full or incremental snapshots and must build immutable
+	// per-destination snapshots. It returns the destinations loaded successfully;
+	// destinations omitted from Ready must not be scheduled. A per-destination
+	// failure must not block other destinations.
+	ApplyConfig(ctx context.Context, snapshot ConfigSnapshot) (Ready []ReadyDestination, err error)
+	// Handle executes one confirmed-started job. Returning review_required means
+	// the outcome is unknown; the Runtime will not re-run the business call.
+	Handle(ctx context.Context, job Job) Outcome
+	// Discover runs one bounded probe/sync operation.
+	Discover(ctx context.Context, op Operation) OperationResult
+}
+
+// EvidencePhase is the persisted phase of one task's execution evidence.
+type EvidencePhase string
+
+const (
+	EvidenceNew      EvidencePhase = "new"
+	EvidenceStarted  EvidencePhase = "started"
+	EvidenceDone     EvidencePhase = "done"
+	EvidenceConflict EvidencePhase = "conflict"
+)
+
+// EvidenceRecord is the evidence returned by EvidenceStore.Begin.
+type EvidenceRecord struct {
+	Phase   EvidencePhase
+	Outcome *Outcome
+	Message string
+}
+
+// EvidenceStore is optional worker-side persistence. Runtime calls Begin
+// before Handle and Finish after the upstream call; Confirm after Gateway
+// confirms completion. When a record is Started or Done, Runtime MUST NOT call
+// Handle again: Done resubmits the stored outcome; Started submits
+// review_required.
+type EvidenceStore interface {
+	Begin(ctx context.Context, destination, taskID, fingerprint string) (EvidenceRecord, error)
+	Finish(ctx context.Context, destination, taskID string, outcome Outcome) error
+	Confirm(ctx context.Context, destination, taskID string) error
+}
+
+// RuntimeConfig configures a Runtime. Client, InstanceID, Concurrency and the
+// Handler are required; the remaining fields have documented defaults.
+type RuntimeConfig struct {
+	Client             *Client
+	InstanceID         string
+	Concurrency        int           // local execution slots, > 0
+	PollWait           time.Duration // bounded long poll per claim, default 20s
+	PollBackoff        time.Duration // initial error backoff, default 500ms
+	MaxBackoff         time.Duration // default 30s
+	LeaseRenewEvery    time.Duration // default 10s
+	ConfigRefreshEvery time.Duration // default 5s
+	ShutdownTimeout    time.Duration // default 15s
+	Evidence           EvidenceStore // optional
+	Now                func() time.Time
+	Random             func() float64                   // jitter in [0,1), default math/rand
+	Logf               func(format string, args ...any) // optional, must never log secrets/inputs
+}
+
+// Runtime drives the Worker API on top of Client: configuration refresh,
+// claiming, start confirmation, lease renewal, cancellation, bounded shutdown,
+// management operations and optional execution evidence. A Runtime is not
+// reusable across multiple Run calls.
+type Runtime struct {
+	cfg     RuntimeConfig
+	handler Handler
+	client  *Client
+	now     func() time.Time
+	random  func() float64
+	logf    func(string, ...any)
+
+	lifeCtx    context.Context
+	cancelLife context.CancelFunc
+	shutdownCh chan struct{}
+
+	mu           sync.Mutex
+	revision     int64
+	fullReload   bool
+	destinations map[string]DestinationConfig
+	ready        map[string]ReadyDestination
+	active       map[string]*activeTask
+	inFlight     int
+	slotCh       chan struct{}
+
+	backgroundWG sync.WaitGroup
+	tasksWG      sync.WaitGroup
+	opsWG        sync.WaitGroup
+}
+
+type activeTask struct {
+	task            ClaimedTask
+	cancel          context.CancelFunc
+	progress        string
+	started         bool
+	leaseLost       bool
+	cancelRequested bool
+}
+
+// NewRuntime validates cfg, applies defaults and returns a Runtime.
+func NewRuntime(cfg RuntimeConfig, handler Handler) (*Runtime, error) {
+	if cfg.Client == nil {
+		return nil, errors.New("mcpworker: RuntimeConfig.Client is required")
+	}
+	if cfg.InstanceID == "" {
+		return nil, errors.New("mcpworker: RuntimeConfig.InstanceID is required")
+	}
+	if cfg.Concurrency <= 0 {
+		return nil, errors.New("mcpworker: RuntimeConfig.Concurrency must be > 0")
+	}
+	if handler == nil {
+		return nil, errors.New("mcpworker: Handler is required")
+	}
+	durations := []struct {
+		name  string
+		value time.Duration
+	}{
+		{"PollWait", cfg.PollWait},
+		{"PollBackoff", cfg.PollBackoff},
+		{"MaxBackoff", cfg.MaxBackoff},
+		{"LeaseRenewEvery", cfg.LeaseRenewEvery},
+		{"ConfigRefreshEvery", cfg.ConfigRefreshEvery},
+		{"ShutdownTimeout", cfg.ShutdownTimeout},
+	}
+	for _, d := range durations {
+		if d.value < 0 {
+			return nil, fmt.Errorf("mcpworker: RuntimeConfig.%s must not be negative", d.name)
+		}
+	}
+	if cfg.PollWait == 0 {
+		cfg.PollWait = 20 * time.Second
+	}
+	if cfg.PollBackoff == 0 {
+		cfg.PollBackoff = 500 * time.Millisecond
+	}
+	if cfg.MaxBackoff == 0 {
+		cfg.MaxBackoff = 30 * time.Second
+	}
+	if cfg.MaxBackoff < cfg.PollBackoff {
+		cfg.MaxBackoff = cfg.PollBackoff
+	}
+	if cfg.LeaseRenewEvery == 0 {
+		cfg.LeaseRenewEvery = 10 * time.Second
+	}
+	if cfg.ConfigRefreshEvery == 0 {
+		cfg.ConfigRefreshEvery = 5 * time.Second
+	}
+	if cfg.ShutdownTimeout == 0 {
+		cfg.ShutdownTimeout = 15 * time.Second
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.Random == nil {
+		cfg.Random = rand.Float64
+	}
+	if cfg.Logf == nil {
+		cfg.Logf = func(string, ...any) {}
+	}
+	return &Runtime{
+		cfg:          cfg,
+		handler:      handler,
+		client:       cfg.Client,
+		now:          cfg.Now,
+		random:       cfg.Random,
+		logf:         cfg.Logf,
+		shutdownCh:   make(chan struct{}),
+		destinations: map[string]DestinationConfig{},
+		ready:        map[string]ReadyDestination{},
+		active:       map[string]*activeTask{},
+		slotCh:       make(chan struct{}, 1),
+	}, nil
+}
+
+// Run loads config, reports ready, serves operations and claims until ctx is
+// cancelled, then stops claiming and waits up to ShutdownTimeout for in-flight
+// work and completion submission. It never re-runs a business call whose
+// result is unknown.
+func (r *Runtime) Run(ctx context.Context) error {
+	r.lifeCtx, r.cancelLife = context.WithCancel(context.Background())
+	defer r.cancelLife()
+
+	if err := r.initialLoad(ctx); err != nil {
+		return err
+	}
+
+	r.backgroundWG.Add(3)
+	go func() { defer r.backgroundWG.Done(); r.configLoop(ctx) }()
+	go func() { defer r.backgroundWG.Done(); r.claimLoop(ctx) }()
+	go func() { defer r.backgroundWG.Done(); r.operationsLoop(ctx) }()
+	heartbeatDone := make(chan struct{})
+	go func() { defer close(heartbeatDone); r.heartbeatLoop(r.lifeCtx) }()
+
+	<-ctx.Done()
+	r.beginShutdown()
+
+	bgDone := make(chan struct{})
+	go func() { r.backgroundWG.Wait(); close(bgDone) }()
+	select {
+	case <-bgDone:
+	case <-time.After(loopStopGrace):
+		r.log("background loops did not stop promptly")
+	}
+
+	workDone := make(chan struct{})
+	go func() {
+		r.tasksWG.Wait()
+		r.opsWG.Wait()
+		close(workDone)
+	}()
+	timer := time.NewTimer(r.cfg.ShutdownTimeout)
+	select {
+	case <-workDone:
+		timer.Stop()
+	case <-timer.C:
+		r.log("shutdown timeout reached; abandoning unconfirmed work for takeover")
+	}
+	r.cancelLife()
+	select {
+	case <-heartbeatDone:
+	case <-time.After(heartbeatStopGrace):
+	}
+	return nil
+}
+
+func (r *Runtime) beginShutdown() {
+	select {
+	case <-r.shutdownCh:
+	default:
+		close(r.shutdownCh)
+	}
+}
+
+func (r *Runtime) isShuttingDown() bool {
+	select {
+	case <-r.shutdownCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// ---------- configuration ----------
+
+func (r *Runtime) initialLoad(ctx context.Context) error {
+	snap, err := r.client.FetchConfig(ctx, 0)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("mcpworker: initial config fetch: %w", err)
+	}
+	ready, applyErr := r.handler.ApplyConfig(ctx, snap)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if applyErr != nil && len(ready) == 0 {
+		return fmt.Errorf("mcpworker: initial config apply: %w", applyErr)
+	}
+	r.applyConfigState(snap, true, ready)
+	if applyErr != nil {
+		r.setFullReload(true)
+		r.log("initial config partially applied: %v", applyErr)
+	}
+	if _, err := r.client.ReportReady(ctx, r.readyReport()); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("mcpworker: initial ready report: %w", err)
+	}
+	return nil
+}
+
+func (r *Runtime) configLoop(ctx context.Context) {
+	b := newBackoff(r.cfg.PollBackoff, r.cfg.MaxBackoff)
+	for {
+		full := r.needFullReload()
+		wait := r.cfg.ConfigRefreshEvery
+		if full {
+			wait = b.next(r.random)
+		} else {
+			b.reset()
+		}
+		if !sleepCtx(ctx, wait) {
+			return
+		}
+		since := r.currentRevision()
+		if full {
+			since = 0
+		}
+		snap, err := r.client.FetchConfig(ctx, since)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			r.setFullReload(true)
+			r.log("config refresh failed: %v", err)
+			continue
+		}
+		isFull := full || snap.FullRequired
+		if !isFull && len(snap.Destinations) == 0 {
+			r.mu.Lock()
+			if snap.Revision > r.revision {
+				r.revision = snap.Revision
+			}
+			r.fullReload = false
+			r.mu.Unlock()
+			b.reset()
+			r.reportReady(ctx)
+			continue
+		}
+		ready, applyErr := r.handler.ApplyConfig(ctx, snap)
+		if ctx.Err() != nil {
+			return
+		}
+		r.applyConfigState(snap, isFull, ready)
+		if applyErr != nil {
+			r.setFullReload(true)
+			r.log("config apply failed (full reload scheduled): %v", applyErr)
+		} else {
+			r.setFullReload(false)
+			b.reset()
+		}
+		r.reportReady(ctx)
+	}
+}
+
+func (r *Runtime) reportReady(ctx context.Context) {
+	if _, err := r.client.ReportReady(ctx, r.readyReport()); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		r.log("ready report failed: %v", err)
+	}
+}
+
+// applyConfigState merges a snapshot into local state and rebuilds the ready
+// set from the destinations the handler reported as loaded. Destinations that
+// are removed, disabled, or omitted from ready are not scheduled.
+func (r *Runtime) applyConfigState(snap ConfigSnapshot, full bool, ready []ReadyDestination) {
+	r.mu.Lock()
+	if full {
+		next := make(map[string]DestinationConfig, len(snap.Destinations))
+		for _, d := range snap.Destinations {
+			next[d.Destination] = d
+		}
+		r.destinations = next
+		for name := range r.ready {
+			if _, ok := next[name]; !ok {
+				delete(r.ready, name)
+			}
+		}
+		for _, d := range snap.Destinations {
+			delete(r.ready, d.Destination)
+		}
+		r.revision = snap.Revision
+	} else {
+		for _, d := range snap.Destinations {
+			r.destinations[d.Destination] = d
+			delete(r.ready, d.Destination)
+		}
+		if snap.Revision > r.revision {
+			r.revision = snap.Revision
+		}
+	}
+	for _, rd := range ready {
+		d, ok := r.destinations[rd.Destination]
+		if !ok || d.Removed || !d.Enabled {
+			continue
+		}
+		r.ready[rd.Destination] = rd
+	}
+	r.mu.Unlock()
+	r.notifySlot()
+}
+
+func (r *Runtime) readyReport() ReadyReport {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	names := make([]string, 0, len(r.ready))
+	for name := range r.ready {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	dests := make([]ReadyDestination, 0, len(names))
+	for _, name := range names {
+		dests = append(dests, r.ready[name])
+	}
+	return ReadyReport{InstanceID: r.cfg.InstanceID, Destinations: dests}
+}
+
+func (r *Runtime) readyList() []ReadyDestination {
+	return r.readyReport().Destinations
+}
+
+func (r *Runtime) needFullReload() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.fullReload
+}
+
+func (r *Runtime) setFullReload(v bool) {
+	r.mu.Lock()
+	r.fullReload = v
+	r.mu.Unlock()
+}
+
+func (r *Runtime) currentRevision() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.revision
+}
+
+// ---------- claiming ----------
+
+func (r *Runtime) freeSlots() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := r.cfg.Concurrency - r.inFlight
+	if n < 0 {
+		n = 0
+	}
+	return n
+}
+
+func (r *Runtime) notifySlot() {
+	select {
+	case r.slotCh <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Runtime) claimLoop(ctx context.Context) {
+	b := newBackoff(r.cfg.PollBackoff, r.cfg.MaxBackoff)
+	var pending *ClaimRequest
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		// A lost response may hide a committed batch. Freeze the entire request until resolved.
+		if pending == nil {
+			free := r.freeSlots()
+			dests := r.readyList()
+			if free <= 0 || len(dests) == 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-r.slotCh:
+				}
+				continue
+			}
+			pending = &ClaimRequest{
+				InstanceID:   r.cfg.InstanceID,
+				RequestID:    newRequestID("claim"),
+				FreeSlots:    free,
+				Destinations: dests,
+				WaitMs:       r.cfg.PollWait.Milliseconds(),
+			}
+		}
+		resp, err := r.client.Claim(ctx, *pending)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if !Retryable(err) {
+				pending = nil
+			}
+			r.log("claim failed: %v", err)
+			if !sleepCtx(ctx, b.next(r.random)) {
+				return
+			}
+			continue
+		}
+		pending = nil
+		if len(resp.Items) == 0 {
+			if !sleepCtx(ctx, b.next(r.random)) {
+				return
+			}
+			continue
+		}
+		b.reset()
+		r.dispatchClaimed(resp.Items)
+	}
+}
+
+func (r *Runtime) dispatchClaimed(items []ClaimedTask) {
+	for _, task := range items {
+		r.mu.Lock()
+		rd, ok := r.ready[task.Destination]
+		match := ok && rd.Revision == task.DefinitionRevision
+		accepted := false
+		if match && r.inFlight < r.cfg.Concurrency {
+			r.inFlight++
+			accepted = true
+			r.tasksWG.Add(1)
+		}
+		r.mu.Unlock()
+		if !match {
+			// Never start a task whose frozen definition does not match the
+			// loaded snapshot. The unstarted lease expires and the task is
+			// requeued by the gateway.
+			r.log("claim item for destination %s revision %d does not match ready snapshot; not starting", task.Destination, task.DefinitionRevision)
+			continue
+		}
+		if !accepted {
+			r.log("claim item %s exceeds local capacity; not starting", task.TaskID)
+			continue
+		}
+		go r.runTask(task)
+	}
+}
+
+func (r *Runtime) taskFinished() {
+	r.mu.Lock()
+	if r.inFlight > 0 {
+		r.inFlight--
+	}
+	r.mu.Unlock()
+	r.tasksWG.Done()
+	r.notifySlot()
+}
+
+// ---------- task lifecycle ----------
+
+func (r *Runtime) runTask(task ClaimedTask) {
+	defer r.taskFinished()
+	taskCtx, cancelTask := context.WithCancel(r.lifeCtx)
+	defer cancelTask()
+	at := &activeTask{task: task, cancel: cancelTask}
+	r.mu.Lock()
+	r.active[task.TaskID] = at
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.active, task.TaskID)
+		r.mu.Unlock()
+	}()
+
+	// 1. Confirm start before any side effect. Retries reuse the same request
+	// id and content because Start is idempotent per request id.
+	startReq := StartRequest{
+		InstanceID: r.cfg.InstanceID,
+		TaskID:     task.TaskID,
+		Generation: task.Generation,
+		LeaseID:    task.LeaseID,
+		RequestID:  newRequestID("start"),
+	}
+	var startResp StartResponse
+	sb := newBackoff(r.cfg.PollBackoff, r.cfg.MaxBackoff)
+	for {
+		if r.isShuttingDown() || taskCtx.Err() != nil {
+			return
+		}
+		resp, err := r.client.Start(taskCtx, startReq)
+		if err == nil {
+			if resp.Cancelled {
+				r.log("task %s start returned cancelled; not executing", task.TaskID)
+				return
+			}
+			startResp = resp
+			break
+		}
+		if taskCtx.Err() != nil || r.isShuttingDown() {
+			// Start outcome unknown or rejected; never call Handle without a
+			// confirmed Start.
+			return
+		}
+		if !Retryable(err) {
+			r.log("start rejected for task %s: %v", task.TaskID, err)
+			return
+		}
+		r.log("start retry for task %s: %v", task.TaskID, err)
+		if !sleepCtx(taskCtx, sb.next(r.random)) {
+			return
+		}
+	}
+	r.mu.Lock()
+	at.started = true
+	r.mu.Unlock()
+
+	deadline := startResp.ExecutionDeadlineAt
+	if deadline.IsZero() {
+		deadline = task.ExecutionDeadlineAt
+	}
+	handleCtx := taskCtx
+	if !deadline.IsZero() {
+		var cancelDeadline context.CancelFunc
+		handleCtx, cancelDeadline = context.WithDeadline(taskCtx, deadline)
+		defer cancelDeadline()
+	}
+
+	// 2. Optional evidence gate. A Started/Done/Conflict record forbids
+	// calling Handle again.
+	evidence := r.cfg.Evidence
+	phase := EvidenceNew
+	if evidence != nil {
+		rec, err := evidence.Begin(handleCtx, task.Destination, task.TaskID, inputFingerprint(task))
+		if err != nil {
+			if handleCtx.Err() != nil || r.lifeCtx.Err() != nil {
+				return
+			}
+			r.log("evidence begin failed for task %s: %v", task.TaskID, err)
+			r.submitComplete(at, Outcome{Category: categoryCrash, Message: "worker evidence unavailable"})
+			return
+		}
+		phase = rec.Phase
+		if phase == "" {
+			phase = EvidenceNew
+		}
+		switch rec.Phase {
+		case EvidenceStarted:
+			r.log("task %s has started evidence without a result; submitting review_required", task.TaskID)
+			r.submitComplete(at, Outcome{Category: categoryReviewRequired, Message: "execution started previously without a recorded result"})
+			return
+		case EvidenceConflict:
+			r.log("task %s has conflicting execution evidence; not executing", task.TaskID)
+			r.submitComplete(at, Outcome{Category: categoryCrash, Message: "execution evidence conflict"})
+			return
+		case EvidenceDone:
+			outcome := Outcome{Category: categoryReviewRequired, Message: "stored outcome is unavailable"}
+			if rec.Outcome != nil {
+				outcome = *rec.Outcome
+			}
+			r.log("task %s has a recorded outcome; resubmitting without executing", task.TaskID)
+			r.submitComplete(at, outcome)
+			return
+		default:
+			phase = EvidenceNew
+		}
+	}
+
+	// 3. Execute the business handler.
+	r.mu.Lock()
+	at.progress = "upstream"
+	r.mu.Unlock()
+	outcome := normalizeOutcome(r.invokeHandle(handleCtx, Job{ClaimedTask: task}))
+	r.mu.Lock()
+	at.progress = ""
+	r.mu.Unlock()
+	if r.lifeCtx.Err() != nil {
+		// Shutdown deadline passed while handling: do not submit a late result.
+		return
+	}
+
+	// 4. Persist the outcome after the upstream call.
+	if evidence != nil && phase == EvidenceNew {
+		fctx, fcancel := r.detachedCtx()
+		if err := evidence.Finish(fctx, task.Destination, task.TaskID, outcome); err != nil {
+			r.log("evidence finish failed for task %s", task.TaskID)
+			outcome = Outcome{Category: categoryReviewRequired, Message: "worker result could not be persisted"}
+		}
+		fcancel()
+	}
+
+	// 5. Submit completion with retries that reuse the same request id and
+	// content.
+	r.submitComplete(at, outcome)
+}
+
+func (r *Runtime) invokeHandle(ctx context.Context, job Job) (out Outcome) {
+	defer func() {
+		if p := recover(); p != nil {
+			r.log("handler panic for task %s", job.TaskID)
+			out = Outcome{Category: categoryCrash, Message: "handler panic"}
+		}
+	}()
+	return r.handler.Handle(ctx, job)
+}
+
+func (r *Runtime) submitComplete(at *activeTask, outcome Outcome) {
+	r.mu.Lock()
+	lost := at.leaseLost
+	r.mu.Unlock()
+	if lost {
+		r.log("task %s lost its lease; discarding local result for takeover", at.task.TaskID)
+		return
+	}
+	outcome = normalizeOutcome(outcome)
+	req := CompleteRequest{
+		InstanceID: r.cfg.InstanceID,
+		TaskID:     at.task.TaskID,
+		Generation: at.task.Generation,
+		LeaseID:    at.task.LeaseID,
+		RequestID:  completeRequestID(at.task.TaskID, at.task.Generation),
+		Category:   outcome.Category,
+		Output:     outcome.Output,
+		Message:    outcome.Message,
+	}
+	b := newBackoff(r.cfg.PollBackoff, r.cfg.MaxBackoff)
+	for {
+		if r.lifeCtx.Err() != nil {
+			return
+		}
+		resp, err := r.client.Complete(r.lifeCtx, req)
+		if err == nil && resp.Confirmed {
+			if resp.Released && outcome.Category != categoryReviewRequired && r.cfg.Evidence != nil {
+				cctx, ccancel := r.detachedCtx()
+				if cerr := r.cfg.Evidence.Confirm(cctx, at.task.Destination, at.task.TaskID); cerr != nil {
+					r.log("evidence confirm failed for task %s: %v", at.task.TaskID, cerr)
+				}
+				ccancel()
+			}
+			return
+		}
+		if r.lifeCtx.Err() != nil {
+			return
+		}
+		if err != nil {
+			if !Retryable(err) {
+				r.log("complete rejected for task %s: %v", at.task.TaskID, err)
+				return
+			}
+			r.log("complete retry for task %s: %v", at.task.TaskID, err)
+		} else {
+			r.log("complete not confirmed for task %s; retrying", at.task.TaskID)
+		}
+		if !sleepCtx(r.lifeCtx, b.next(r.random)) {
+			return
+		}
+	}
+}
+
+func (r *Runtime) detachedCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.lifeCtx), evidenceCallTimeout)
+}
+
+func completeRequestID(taskID string, generation int64) string {
+	return "complete-" + taskID + "-" + strconv.FormatInt(generation, 10)
+}
+
+func normalizeOutcome(o Outcome) Outcome {
+	switch o.Category {
+	case categoryOK, categoryError, categoryCrash, categoryCancelled, categoryReviewRequired:
+		return o
+	}
+	return Outcome{Category: categoryCrash, Message: "handler returned an invalid outcome category"}
+}
+
+// inputFingerprint hashes the frozen task identity and input so that a
+// re-claimed task with different input never reuses stale evidence.
+func inputFingerprint(task ClaimedTask) string {
+	payload := struct {
+		Destination string    `json:"destination"`
+		Input       TaskInput `json:"input"`
+	}{Destination: task.Destination, Input: task.Input}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		data = []byte(task.Destination + "|" + task.TaskID)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// ---------- heartbeat ----------
+
+func (r *Runtime) heartbeatLoop(ctx context.Context) {
+	ticker := time.NewTicker(r.cfg.LeaseRenewEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.heartbeatOnce(ctx)
+		}
+	}
+}
+
+func (r *Runtime) heartbeatOnce(ctx context.Context) {
+	r.mu.Lock()
+	if len(r.active) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	items := make([]HeartbeatItem, 0, len(r.active))
+	for _, at := range r.active {
+		items = append(items, HeartbeatItem{
+			TaskID:     at.task.TaskID,
+			Generation: at.task.Generation,
+			LeaseID:    at.task.LeaseID,
+			Progress:   at.progress,
+		})
+	}
+	r.mu.Unlock()
+	sort.Slice(items, func(i, j int) bool { return items[i].TaskID < items[j].TaskID })
+
+	for start := 0; start < len(items); start += maxHeartbeatBatch {
+		end := start + maxHeartbeatBatch
+		if end > len(items) {
+			end = len(items)
+		}
+		resp, err := r.client.Heartbeat(ctx, HeartbeatRequest{InstanceID: r.cfg.InstanceID, Items: items[start:end]})
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			r.log("heartbeat failed: %v", err)
+			continue
+		}
+		for _, res := range resp.Results {
+			r.applyHeartbeatResult(res)
+		}
+	}
+}
+
+func (r *Runtime) applyHeartbeatResult(res HeartbeatResult) {
+	r.mu.Lock()
+	at := r.active[res.TaskID]
+	if at == nil {
+		r.mu.Unlock()
+		return
+	}
+	var cancel context.CancelFunc
+	lostLease := false
+	switch {
+	case res.Cancelled || res.Code == "cancelled":
+		at.cancelRequested = true
+		cancel = at.cancel
+	case !res.OK:
+		at.leaseLost = true
+		lostLease = true
+		cancel = at.cancel
+	default:
+		if res.LeaseExpiresAt != nil {
+			at.task.LeaseExpiresAt = *res.LeaseExpiresAt
+		}
+	}
+	r.mu.Unlock()
+	if cancel != nil {
+		if lostLease {
+			r.log("task %s lost its lease (%s); cancelling execution", res.TaskID, res.Code)
+		} else {
+			r.log("task %s cancellation requested; propagating to handler", res.TaskID)
+		}
+		cancel()
+	}
+}
+
+// ---------- management operations ----------
+
+func (r *Runtime) operationsLoop(ctx context.Context) {
+	b := newBackoff(r.cfg.PollBackoff, r.cfg.MaxBackoff)
+	retryReqID := ""
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		reqID := retryReqID
+		if reqID == "" {
+			reqID = newRequestID("op")
+		}
+		req := OperationClaimRequest{
+			InstanceID: r.cfg.InstanceID,
+			RequestID:  reqID,
+			WaitMs:     r.cfg.PollWait.Milliseconds(),
+		}
+		resp, err := r.client.ClaimOperation(ctx, req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if Retryable(err) {
+				retryReqID = reqID
+			} else {
+				retryReqID = ""
+			}
+			r.log("operation claim failed: %v", err)
+			if !sleepCtx(ctx, b.next(r.random)) {
+				return
+			}
+			continue
+		}
+		retryReqID = ""
+		if resp.Operation == nil {
+			if !sleepCtx(ctx, b.next(r.random)) {
+				return
+			}
+			continue
+		}
+		b.reset()
+		op := *resp.Operation
+		r.opsWG.Add(1)
+		go r.runOperation(op)
+	}
+}
+
+func (r *Runtime) runOperation(op Operation) {
+	defer r.opsWG.Done()
+	opCtx, cancel := context.WithCancel(r.lifeCtx)
+	defer cancel()
+	result := r.invokeDiscover(opCtx, op)
+	result.InstanceID = r.cfg.InstanceID
+	if result.Status != "succeeded" && result.Status != "failed" {
+		result.Status = "failed"
+	}
+	if r.lifeCtx.Err() != nil {
+		return
+	}
+	b := newBackoff(r.cfg.PollBackoff, r.cfg.MaxBackoff)
+	for {
+		if r.lifeCtx.Err() != nil {
+			return
+		}
+		_, err := r.client.CompleteOperation(r.lifeCtx, op.OperationID, result)
+		if err == nil {
+			return
+		}
+		if r.lifeCtx.Err() != nil {
+			return
+		}
+		if !Retryable(err) {
+			r.log("operation %s result rejected: %v", op.OperationID, err)
+			return
+		}
+		r.log("operation %s result retry: %v", op.OperationID, err)
+		if !sleepCtx(r.lifeCtx, b.next(r.random)) {
+			return
+		}
+	}
+}
+
+func (r *Runtime) invokeDiscover(ctx context.Context, op Operation) (res OperationResult) {
+	defer func() {
+		if p := recover(); p != nil {
+			r.log("discover panic for operation %s", op.OperationID)
+			res = OperationResult{Status: "failed", Error: "discover handler panic"}
+		}
+	}()
+	return r.handler.Discover(ctx, op)
+}
+
+// ---------- helpers ----------
+
+func (r *Runtime) log(format string, args ...any) {
+	if r.logf == nil {
+		return
+	}
+	all := make([]any, 0, len(args)+1)
+	all = append(all, r.now().UTC().Format(time.RFC3339Nano))
+	all = append(all, args...)
+	r.logf("%s mcpworker: "+format, all...)
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}

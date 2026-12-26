@@ -1,0 +1,36 @@
+# mcp-worker-sdk-go
+
+适用于 Gateway Worker API v1。Go 1.26.1，仅使用标准库。
+
+## 安装
+
+```sh
+go get github.com/hellobenben/mcp-worker-sdk-go@v0.1.0
+```
+
+```go
+import mcpworker "github.com/hellobenben/mcp-worker-sdk-go"
+```
+
+## Client
+
+`mcpworker.NewClient(Config{BaseURL, Token, InstanceID, HTTPClient, Now, RequestTimeout, UserAgent})` 返回显式操作：`FetchConfig`、`ReportReady`、`Claim`、`Start`、`Heartbeat`、`Takeover`、`Complete`、`ClaimOperation`、`CompleteOperation`。请求带 Bearer 令牌与 `X-Request-ID`，不跟随重定向，响应上限 8 MiB。协议错误解析为 `*mcpworker.Error`（`Status/Code/Message/RequestID`），`Retryable` 仅对 429、5xx 与传输错误为真。显式调用方须在第一次请求前设置并保留 RequestID 和完整请求，响应不明时原样重试。留空由客户端生成单次请求号。Runtime 会在重试期间保留原空闲量和目的地修订，过期或失权的领取不能开工。
+
+业务目录注册单独使用指向 Admin 的 Client，调用 `Register(ctx, destination, registrationToken, Registration{Generation, Tools})`。注册令牌只能用于指定目的地，禁止复用运行令牌。同代次重发须保留相同目录，更改目录时增加代次。注册成功后仍需通过运行端拉取配置、上报已加载版本并确认就绪。长任务可直接使用 Client 管理租约，在本地持久化任务关联和终态，收到确认后再标记已发布。
+
+## Runtime
+
+`mcpworker.NewRuntime(RuntimeConfig{Client, InstanceID, Concurrency, PollWait, PollBackoff, MaxBackoff, LeaseRenewEvery, ConfigRefreshEvery, ShutdownTimeout, Evidence, Now, Random, Logf}, handler)`，`Run(ctx)` 直到进程取消：
+
+1. 首次全量拉取配置；失败直接返回错误，不领取任务。
+2. `Handler.ApplyConfig` 构建按目的地隔离的不可变快照并返回成功加载项；`ReportReady` 只上报成功项。增量失败或断档时重新全量拉取，单个目的地失败不影响其他目的地。
+3. 按本机空闲量与就绪目的地领取，校验 `definitionRevision`，先 `Start` 再 `Handle`；心跳批量续租并检查取消，取消上下文传递给处理器。
+4. 结果不明时提交 `review_required`；完成后以同一请求号/内容重试 `Complete` 直至确认、明确拒绝或停机期限。
+5. `ShutdownTimeout` 内停止领取与管理作业，等待在途任务并补交结果；不发起新的业务调用。
+6. 管理作业循环：`ClaimOperation` → `Handler.Discover` → `CompleteOperation`。
+
+## 支持范围与恢复责任
+
+- 支持：Gateway Worker API v1 的全部操作、长轮询退避、多目的地单实例、限时停机、批量续租。
+- 恢复责任：SDK 不会重跑结果不明的业务。需要「外部副作用至多一次」的处理器应注入 `EvidenceStore`：`Begin` 在调用前记录 `started`，`Finish` 记录冻结结果，Gateway 确认释放后 `Confirm`。结果落库失败时只提交 `review_required`，保留原占用和启动记录，等待核对。查到 `done` 只补交原结果；查到 `started` 无结果提交 `review_required` 等待核对；指纹冲突不执行。`EvidenceStore` 的持久化与权限由使用方实现。
+- 凭据与任务参数不写入日志。
