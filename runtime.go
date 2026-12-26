@@ -36,8 +36,8 @@ type Outcome struct {
 
 // Job is a confirmed-started task handed to Handler.Handle.
 type Job struct {
-	cancelRequested func() bool
-	check           func(context.Context) bool
+	cancellation <-chan struct{}
+	check        func(context.Context) bool
 	ClaimedTask
 }
 
@@ -136,13 +136,13 @@ type Runtime struct {
 }
 
 type activeTask struct {
-	task            ClaimedTask
-	cancel          context.CancelFunc
-	progress        string
-	started         bool
-	leaseLost       bool
-	cancelRequested bool
-	expiry          *time.Timer
+	task      ClaimedTask
+	cancel    context.CancelFunc
+	progress  string
+	started   bool
+	leaseLost bool
+	intent    chan struct{}
+	expiry    *time.Timer
 }
 
 // NewRuntime validates cfg, applies defaults and returns a Runtime.
@@ -712,7 +712,7 @@ func (r *Runtime) runTask(task ClaimedTask, recovery bool) {
 	r.mu.Lock()
 	at.progress = "upstream"
 	r.mu.Unlock()
-	outcome := normalizeOutcome(r.invokeHandle(handleCtx, Job{ClaimedTask: task}))
+	outcome := normalizeOutcome(r.invokeHandle(handleCtx, Job{ClaimedTask: task, cancellation: r.cancellation(at)}))
 	r.mu.Lock()
 	at.progress = ""
 	r.mu.Unlock()
@@ -901,13 +901,15 @@ func (r *Runtime) applyHeartbeatResult(res HeartbeatResult, generation int64) {
 	lostLease := false
 	switch {
 	case r.cfg.Recover != nil && res.OK:
-		at.cancelRequested = at.cancelRequested || res.Cancelled
+		if res.Cancelled {
+			at.requestCancel()
+		}
 		if res.LeaseExpiresAt != nil && (at.expiry == nil || res.LeaseExpiresAt.After(at.task.LeaseExpiresAt)) {
 			at.task.LeaseExpiresAt = *res.LeaseExpiresAt
 			r.armExpiry(at)
 		}
 	case r.cfg.Recover == nil && (res.Cancelled || res.Code == "cancelled"):
-		at.cancelRequested = true
+		at.requestCancel()
 		cancel = at.cancel
 	case !res.OK:
 		at.leaseLost = true
