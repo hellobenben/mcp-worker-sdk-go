@@ -77,6 +77,17 @@ func (c *TaskContext) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+// UnmarshalJSON validates the envelope before decoding the context. Arguments
+// stay opaque even if a tool uses keys that resemble protocol fields.
+func (i *TaskInput) UnmarshalJSON(raw []byte) error {
+	var v TaskInput
+	if err := decodeFields(raw, map[string]any{"arguments": &v.Arguments, "tool": &v.Tool, "context": &v.Context}); err != nil {
+		return err
+	}
+	*i = v
+	return nil
+}
+
 func (t ClaimedTask) validContext(protocol string) bool {
 	const delivery = "@delivery"
 	c, tool := t.Input.Context, t.Input.Tool

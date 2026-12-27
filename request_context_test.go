@@ -84,3 +84,8 @@ func TestGenerationClaimAndTakeover(t *testing.T) {
 		}
 	}
 }
+
+func TestRepeatedTaskContextIsInvalid(t *testing.T) {
+ var input TaskInput
+ if json.Unmarshal([]byte(`{"context":{"route":"first"},"context":{"route":"second"}}`),&input)==nil { t.Fatal("duplicate task context replaced") }
+}
