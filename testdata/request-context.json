@@ -1,0 +1,62 @@
+[
+  {
+    "name": "valid",
+    "valid": true,
+    "wire": "{\"userId\":\"9007199254740993\",\"budgetId\":\"aaaabbbb-0000-4000-8000-000000000001\",\"rootRequestId\":\"aaaabbbb-0000-4000-8000-000000000002\",\"artifactContext\":\"aaaabbbb-0000-4000-8000-000000000003\"}"
+  },
+  {
+    "name": "missing",
+    "valid": false,
+    "wire": "{\"budgetId\":\"aaaabbbb-0000-4000-8000-000000000001\",\"rootRequestId\":\"aaaabbbb-0000-4000-8000-000000000002\",\"artifactContext\":\"aaaabbbb-0000-4000-8000-000000000003\"}"
+  },
+  {
+    "name": "extra",
+    "valid": false,
+    "wire": "{\"userId\":\"9007199254740993\",\"budgetId\":\"aaaabbbb-0000-4000-8000-000000000001\",\"rootRequestId\":\"aaaabbbb-0000-4000-8000-000000000002\",\"artifactContext\":\"aaaabbbb-0000-4000-8000-000000000003\",\"x\":1}"
+  },
+  {
+    "name": "empty",
+    "valid": false,
+    "wire": "{\"userId\":\" \",\"budgetId\":\"aaaabbbb-0000-4000-8000-000000000001\",\"rootRequestId\":\"aaaabbbb-0000-4000-8000-000000000002\",\"artifactContext\":\"aaaabbbb-0000-4000-8000-000000000003\"}"
+  },
+  {
+    "name": "numeric",
+    "valid": false,
+    "wire": "{\"userId\":42,\"budgetId\":\"aaaabbbb-0000-4000-8000-000000000001\",\"rootRequestId\":\"aaaabbbb-0000-4000-8000-000000000002\",\"artifactContext\":\"aaaabbbb-0000-4000-8000-000000000003\"}"
+  },
+  {
+    "name": "nil",
+    "valid": false,
+    "wire": "{\"userId\":\"9007199254740993\",\"budgetId\":\"00000000-0000-0000-0000-000000000000\",\"rootRequestId\":\"aaaabbbb-0000-4000-8000-000000000002\",\"artifactContext\":\"aaaabbbb-0000-4000-8000-000000000003\"}"
+  },
+  {
+    "name": "uppercase",
+    "valid": false,
+    "wire": "{\"userId\":\"9007199254740993\",\"budgetId\":\"AAAABBBB-0000-4000-8000-000000000001\",\"rootRequestId\":\"aaaabbbb-0000-4000-8000-000000000002\",\"artifactContext\":\"aaaabbbb-0000-4000-8000-000000000003\"}"
+  },
+  {
+    "name": "compact",
+    "valid": false,
+    "wire": "{\"userId\":\"9007199254740993\",\"budgetId\":\"aaaabbbb-0000-4000-8000-000000000001\",\"rootRequestId\":\"aaaabbbb-0000-4000-8000-000000000002\",\"artifactContext\":\"aaaabbbb000040008000000000000003\"}"
+  },
+  {
+    "name": "equal",
+    "valid": false,
+    "wire": "{\"userId\":\"9007199254740993\",\"budgetId\":\"aaaabbbb-0000-4000-8000-000000000001\",\"rootRequestId\":\"aaaabbbb-0000-4000-8000-000000000001\",\"artifactContext\":\"aaaabbbb-0000-4000-8000-000000000003\"}"
+  },
+  {
+    "name": "duplicate",
+    "valid": false,
+    "wire": "{\"userId\":\"42\",\"userId\":\"9007199254740993\",\"budgetId\":\"aaaabbbb-0000-4000-8000-000000000001\",\"rootRequestId\":\"aaaabbbb-0000-4000-8000-000000000002\",\"artifactContext\":\"aaaabbbb-0000-4000-8000-000000000003\"}"
+  },
+  {
+    "name": "wrongCase",
+    "valid": false,
+    "wire": "{\"UserId\":\"9007199254740993\",\"budgetId\":\"aaaabbbb-0000-4000-8000-000000000001\",\"rootRequestId\":\"aaaabbbb-0000-4000-8000-000000000002\",\"artifactContext\":\"aaaabbbb-0000-4000-8000-000000000003\"}"
+  },
+  {
+    "name": "null",
+    "valid": false,
+    "wire": "null"
+  }
+]

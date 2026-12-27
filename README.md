@@ -36,3 +36,7 @@ import mcpworker "github.com/hellobenben/mcp-worker-sdk-go"
 ## 空白副本核对
 
 Client.Recoverable 按就绪目的地、修订、After 游标及 Limit 查询，仅返回元数据。Takeover 须原样传回 WorkerID 和 Generation。RuntimeConfig.Recover 仅用于无本地 Evidence 的执行器，复用本机执行槽、心跳和停机上限。接管后先心跳再执行 Recover，绝不 Start。首次 Handle 和 Recover 均通过 Job.CancelRequested 读取取消意图，或等待 Job.Cancellation() 单次关闭。每代独立，失租和停机通过 ctx.Done() 传递，通过 Job.CheckLease 在外调前重新确认权限。租约到期和撤权取消上下文。核对回调自行限制原调用的等待窗口，不得重发。未设置 Recover 的执行器保持原行为。
+
+## Worker v1 request identity
+
+Generation jobs expose `job.Input.Context.RequestContext` after Start or a successful takeover. All four members are strings. The SDK validates the wire format before dispatch and checks presence against the configured destination protocol. HTTP, MCP and restricted @delivery tasks omit this field. Never log it or expand it into forwarded headers. A recovery handler reconciles by the original task ID and must never submit another model call.

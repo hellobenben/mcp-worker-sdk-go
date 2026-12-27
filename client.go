@@ -126,8 +126,10 @@ func (c *Client) Claim(ctx context.Context, req ClaimRequest) (ClaimResponse, er
 	var out ClaimResponse
 	req.RequestID = requestIDOrNew(req.RequestID, "claim")
 	wait := time.Duration(maxInt64(req.WaitMs, 0)) * time.Millisecond
-	err := c.do(ctx, http.MethodPost, "/claim", nil, req, &out, req.RequestID, wait)
-	return out, err
+	if err := c.do(ctx, http.MethodPost, "/claim", nil, req, &out, req.RequestID, wait); err != nil {
+		return ClaimResponse{}, err
+	}
+	return out, nil
 }
 
 // Start confirms that the worker is about to execute a claimed task. Only a
@@ -150,8 +152,10 @@ func (c *Client) Heartbeat(ctx context.Context, req HeartbeatRequest) (Heartbeat
 func (c *Client) Takeover(ctx context.Context, req TakeoverRequest) (ClaimedTask, error) {
 	var out ClaimedTask
 	req.RequestID = requestIDOrNew(req.RequestID, "takeover")
-	err := c.do(ctx, http.MethodPost, "/takeover", nil, req, &out, req.RequestID, 0)
-	return out, err
+	if err := c.do(ctx, http.MethodPost, "/takeover", nil, req, &out, req.RequestID, 0); err != nil {
+		return ClaimedTask{}, err
+	}
+	return out, nil
 }
 
 // Complete submits the execution outcome of a started task. Retrying the same

@@ -553,7 +553,7 @@ func (r *Runtime) dispatchClaimed(items []ClaimedTask, recovery bool) {
 	for _, task := range items {
 		r.mu.Lock()
 		rd, ok := r.ready[task.Destination]
-		match := ok && r.acceptRevisionLocked(rd, task.DefinitionRevision)
+		match := ok && r.acceptRevisionLocked(rd, task.DefinitionRevision) && task.validContext(r.destinations[task.Destination].Protocol)
 		accepted := false
 		if match && r.inFlight < r.cfg.Concurrency {
 			r.inFlight++
@@ -565,7 +565,7 @@ func (r *Runtime) dispatchClaimed(items []ClaimedTask, recovery bool) {
 			// Never start a task whose frozen definition does not match the
 			// loaded snapshot. The unstarted lease expires and the task is
 			// requeued by the gateway.
-			r.log("claim item for destination %s revision %d does not match ready snapshot; not starting", task.Destination, task.DefinitionRevision)
+			r.log("claim item for destination %s revision %d failed snapshot or context validation; not starting", task.Destination, task.DefinitionRevision)
 			continue
 		}
 		if !accepted {
