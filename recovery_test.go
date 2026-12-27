@@ -19,6 +19,9 @@ func TestRecoveryExpiresDuringHeartbeatOutage(t *testing.T) {
 		return 200, fullConfig(8, d)
 	})
 	task := makeTask("outage", "images", 7)
+	if err := json.Unmarshal([]byte(`{"requestContext":{"userId":"9007199254740993","budgetId":"aaaabbbb-0000-4000-8000-000000000001","rootRequestId":"aaaabbbb-0000-4000-8000-000000000002","artifactContext":"aaaabbbb-0000-4000-8000-000000000003"}}`), &task.Input.Context); err != nil {
+		t.Fatal(err)
+	}
 	task.Generation = 2
 	now := time.Now()
 	task.StartedAt = &now

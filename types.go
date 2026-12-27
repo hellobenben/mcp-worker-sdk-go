@@ -111,9 +111,10 @@ type ClaimResponse struct {
 
 // TaskContext carries routing and grant context for one task.
 type TaskContext struct {
-	Route   string            `json:"route"`
-	GrantID string            `json:"grantId"`
-	Headers map[string]string `json:"headers"`
+	RequestContext *RequestContext   `json:"requestContext,omitempty"`
+	Route          string            `json:"route"`
+	GrantID        string            `json:"grantId"`
+	Headers        map[string]string `json:"headers"`
 }
 
 // ToolInput is the frozen tool execution mapping for one task.
