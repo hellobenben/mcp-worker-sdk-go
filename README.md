@@ -29,6 +29,8 @@ import mcpworker "github.com/hellobenben/mcp-worker-sdk-go"
 
 领取超批返回 409 capacity_exceeded。Runtime 丢弃该请求号，将本次批量减半至最少一项，并按最新空位和就绪列表重新申请。409 lease_expired、stale_generation、request_conflict、conflict 和 410 claim_expired 均停止原请求。429 backoff、500 internal 或响应不明时保留原号和全部参数，按配置上限退避。完成确认以 confirmed 为准，released 为 false 时也停止重试。
 
+批量心跳被明确拒绝为超批时，Runtime 从同一任务开始缩小批次并记住本进程的上限。恢复扫描为只读分页，每页至多 64 项，与新工作领取上限分开。
+
 ## 支持范围与恢复责任
 
 - 支持：Gateway Worker API v1 的全部操作、长轮询退避、多目的地单实例、限时停机、批量续租。

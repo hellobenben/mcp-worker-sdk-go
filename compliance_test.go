@@ -10,6 +10,37 @@ import (
 	"time"
 )
 
+func TestHeartbeatSmallBatchRenewsEachTaskAndLearnsBound(t *testing.T) {
+	gw := newStubGateway(t)
+	gw.setHeartbeat(func(req HeartbeatRequest) (int, any) {
+		if len(req.Items) > 1 {
+			return 409, apiErrorBody("capacity_exceeded", "batch", "")
+		}
+		return 200, HeartbeatResponse{Results: []HeartbeatResult{{TaskID: req.Items[0].TaskID, OK: true}}}
+	})
+	rt, _ := newTestRuntime(t, gw, &testHandler{}, nil)
+	for _, id := range []string{"b", "a"} {
+		rt.active[id] = &activeTask{task: makeTask(id, "source", 7), started: true}
+	}
+	rt.heartbeatOnce(t.Context())
+	rt.heartbeatOnce(t.Context())
+	var calls [][]string
+	for _, r := range gw.requestsFor("/heartbeat") {
+		var request HeartbeatRequest
+		if err := json.Unmarshal(r.body, &request); err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, it := range request.Items {
+			ids = append(ids, it.TaskID)
+		}
+		calls = append(calls, ids)
+	}
+	if !reflect.DeepEqual(calls, [][]string{{"a", "b"}, {"a"}, {"b"}, {"a"}, {"b"}}) {
+		t.Fatalf("heartbeat sequence %v", calls)
+	}
+}
+
 func TestWithdrawalDuringRecoveryScan(t *testing.T) {
 	gw := newStubGateway(t)
 	gw.setConfig(func(int64) (int, any) { return 200, fullConfig(7, destConfig("a", 7)) })

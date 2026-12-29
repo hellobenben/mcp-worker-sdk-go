@@ -128,8 +128,10 @@ type Runtime struct {
 	loaded       map[string]ReadyDestination
 	ready        map[string]ReadyDestination
 	active       map[string]*activeTask
-	inFlight     int
-	slotCh       chan struct{}
+	// Only heartbeatLoop reads and updates this learned service limit.
+	heartbeatBatch int
+	inFlight       int
+	slotCh         chan struct{}
 
 	backgroundWG sync.WaitGroup
 	tasksWG      sync.WaitGroup
@@ -210,18 +212,19 @@ func NewRuntime(cfg RuntimeConfig, handler Handler) (*Runtime, error) {
 		cfg.Logf = func(string, ...any) {}
 	}
 	return &Runtime{
-		cfg:          cfg,
-		handler:      handler,
-		client:       cfg.Client,
-		now:          cfg.Now,
-		random:       cfg.Random,
-		logf:         cfg.Logf,
-		shutdownCh:   make(chan struct{}),
-		destinations: map[string]DestinationConfig{},
-		loaded:       map[string]ReadyDestination{},
-		ready:        map[string]ReadyDestination{},
-		active:       map[string]*activeTask{},
-		slotCh:       make(chan struct{}, 1),
+		cfg:            cfg,
+		handler:        handler,
+		client:         cfg.Client,
+		now:            cfg.Now,
+		random:         cfg.Random,
+		logf:           cfg.Logf,
+		shutdownCh:     make(chan struct{}),
+		destinations:   map[string]DestinationConfig{},
+		loaded:         map[string]ReadyDestination{},
+		ready:          map[string]ReadyDestination{},
+		active:         map[string]*activeTask{},
+		heartbeatBatch: maxHeartbeatBatch,
+		slotCh:         make(chan struct{}, 1),
 	}, nil
 }
 
@@ -919,12 +922,16 @@ func (r *Runtime) heartbeatOnce(ctx context.Context) {
 	r.mu.Unlock()
 	sort.Slice(items, func(i, j int) bool { return items[i].TaskID < items[j].TaskID })
 
-	for start := 0; start < len(items); start += maxHeartbeatBatch {
-		end := start + maxHeartbeatBatch
-		if end > len(items) {
-			end = len(items)
-		}
+	for start := 0; start < len(items); {
+		end := min(start+r.heartbeatBatch, len(items))
 		resp, err := r.client.Heartbeat(ctx, HeartbeatRequest{InstanceID: r.cfg.InstanceID, Items: items[start:end]})
+		// A batch rejection renews nothing. Retry the same prefix and
+		// keep the smaller limit for the rest of this runtime.
+		if size := end - start; size > 1 && IsCode(err, "capacity_exceeded") && !Retryable(err) {
+			r.heartbeatBatch = size / 2
+			continue
+		}
+		start = end
 		if err != nil {
 			if ctx.Err() != nil {
 				return
