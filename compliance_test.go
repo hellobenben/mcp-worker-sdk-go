@@ -181,3 +181,26 @@ func TestClaimCapacityRecomputedAndTransientRequestsFrozen(t *testing.T) {
 		assertJSONEqual(t, calls[1].body, call.body)
 	}
 }
+
+func TestClaimTransportDeadlinePreservesEntireRequest(t *testing.T) {
+	gw := newStubGateway(t)
+	gw.setConfig(func(int64) (int, any) { return 200, fullConfig(7, destConfig("a", 7)) })
+	var count atomic.Int32
+	release := make(chan struct{})
+	defer close(release)
+	gw.setClaim(func(ClaimRequest) (int, any) {
+		if count.Add(1) == 1 {
+			<-release
+		}
+		return 200, ClaimResponse{}
+	})
+	rt, _ := newTestRuntime(t, gw, &testHandler{}, func(c *RuntimeConfig) {
+		c.ConfigRefreshEvery = time.Minute
+		c.Client.requestTimeout = 500 * time.Millisecond
+	})
+	run := startRun(t, rt)
+	defer func() { run.cancel(); _ = run.wait(t, time.Second) }()
+	waitFor(t, 5*time.Second, func() bool { return count.Load() >= 2 }, "retry after lost response")
+	requests := gw.requestsFor("/claim")
+	assertJSONEqual(t, requests[0].body, requests[1].body)
+}
