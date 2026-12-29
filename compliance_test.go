@@ -32,6 +32,24 @@ func TestWithdrawalDuringRecoveryScan(t *testing.T) {
 	}
 }
 
+func TestSameRevisionRemainsConfirmedDuringRefresh(t *testing.T) {
+	gw := newStubGateway(t)
+	snap := fullConfig(7, destConfig("a", 7))
+	gw.setConfig(func(int64) (int, any) { return 200, snap })
+	rt, _ := newTestRuntime(t, gw, &testHandler{}, nil)
+	if err := rt.initialLoad(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rt.applyConfigState(snap, false, defaultReady(snap))
+	if len(rt.readyList()) != 1 {
+		t.Fatal("identical refresh interrupted confirmed revision")
+	}
+	rt.applyConfigState(snap, false, nil)
+	if len(rt.readyList()) != 0 {
+		t.Fatal("failed revision remained ready")
+	}
+}
+
 func TestSameCompletionAfterUncertainResponse(t *testing.T) {
 	for _, category := range []string{"error", "review_required"} {
 		t.Run(category, func(t *testing.T) {

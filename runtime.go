@@ -417,7 +417,6 @@ func (r *Runtime) applyConfigState(snap ConfigSnapshot, full bool, ready []Ready
 	r.mu.Lock()
 	if full {
 		clear(r.loaded)
-		clear(r.ready)
 		clear(r.destinations)
 	}
 	if full || snap.Revision > r.revision {
@@ -426,7 +425,6 @@ func (r *Runtime) applyConfigState(snap ConfigSnapshot, full bool, ready []Ready
 	for _, d := range snap.Destinations {
 		r.destinations[d.Destination] = d
 		delete(r.loaded, d.Destination)
-		delete(r.ready, d.Destination)
 	}
 	for _, rd := range ready {
 		d, ok := r.destinations[rd.Destination]
@@ -435,8 +433,18 @@ func (r *Runtime) applyConfigState(snap ConfigSnapshot, full bool, ready []Ready
 		}
 		r.loaded[rd.Destination] = rd
 	}
+	r.retainConfirmedLocked()
 	r.mu.Unlock()
 	r.notifySlot()
+}
+
+// A refresh must not interrupt a takeover using the same loaded definition.
+func (r *Runtime) retainConfirmedLocked() {
+	for name, current := range r.ready {
+		if r.loaded[name] != current {
+			delete(r.ready, name)
+		}
+	}
 }
 
 func (r *Runtime) readyReport() ReadyReport {
