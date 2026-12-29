@@ -38,6 +38,9 @@ func (c *Client) Recoverable(ctx context.Context, q RecoverableRequest) (Recover
 // The claim loop owns slot admission for both paths. Scan one page per
 // destination per iteration, including when destination capacity is exhausted.
 func (r *Runtime) recoverPage(ctx context.Context, d ReadyDestination, after string) (string, error) {
+	if ctx.Err() != nil || !r.confirmedForRecovery(d) {
+		return "", nil
+	}
 	const maxPage = 64
 	limit := min(maxPage, r.freeSlots())
 	if limit == 0 {
@@ -48,6 +51,10 @@ func (r *Runtime) recoverPage(ctx context.Context, d ReadyDestination, after str
 		return after, err
 	}
 	for _, x := range page.Items {
+		// A configuration update can withdraw access while the page is in flight.
+		if !r.confirmedForRecovery(d) {
+			return "", nil
+		}
 		if ctx.Err() != nil || r.freeSlots() == 0 {
 			break
 		}
@@ -68,6 +75,13 @@ func (r *Runtime) recoverPage(ctx context.Context, d ReadyDestination, after str
 		r.dispatchClaimed([]ClaimedTask{task}, true)
 	}
 	return page.Next, nil
+}
+
+func (r *Runtime) confirmedForRecovery(d ReadyDestination) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ready, ok := r.ready[d.Destination]
+	return ok && ready == d && r.cfg.Recover != nil
 }
 
 // CancelRequested distinguishes user intent from lease loss. Recovery-aware

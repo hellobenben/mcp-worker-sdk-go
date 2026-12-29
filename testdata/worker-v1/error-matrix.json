@@ -1,0 +1,74 @@
+[
+  {
+    "status": 409,
+    "error": {
+      "code": "capacity_exceeded",
+      "message": "worker request failed",
+      "requestId": "test-1"
+    },
+    "retry": false
+  },
+  {
+    "status": 409,
+    "error": {
+      "code": "request_conflict",
+      "message": "worker request failed",
+      "requestId": "test-1"
+    },
+    "retry": false
+  },
+  {
+    "status": 409,
+    "error": {
+      "code": "lease_expired",
+      "message": "worker request failed",
+      "requestId": "test-1"
+    },
+    "retry": false
+  },
+  {
+    "status": 409,
+    "error": {
+      "code": "conflict",
+      "message": "worker request failed",
+      "requestId": "test-1"
+    },
+    "retry": false
+  },
+  {
+    "status": 409,
+    "error": {
+      "code": "stale_generation",
+      "message": "worker request failed",
+      "requestId": "test-1"
+    },
+    "retry": false
+  },
+  {
+    "status": 410,
+    "error": {
+      "code": "claim_expired",
+      "message": "worker request failed",
+      "requestId": "test-1"
+    },
+    "retry": false
+  },
+  {
+    "status": 429,
+    "error": {
+      "code": "backoff",
+      "message": "worker request failed",
+      "requestId": "test-1"
+    },
+    "retry": true
+  },
+  {
+    "status": 500,
+    "error": {
+      "code": "internal",
+      "message": "worker request failed",
+      "requestId": "test-1"
+    },
+    "retry": true
+  }
+]

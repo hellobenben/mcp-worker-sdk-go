@@ -125,10 +125,13 @@ type Runtime struct {
 	revision     int64
 	fullReload   bool
 	destinations map[string]DestinationConfig
+	loaded       map[string]ReadyDestination
 	ready        map[string]ReadyDestination
 	active       map[string]*activeTask
-	inFlight     int
-	slotCh       chan struct{}
+	// Only heartbeatLoop reads and updates this learned service limit.
+	heartbeatBatch int
+	inFlight       int
+	slotCh         chan struct{}
 
 	backgroundWG sync.WaitGroup
 	tasksWG      sync.WaitGroup
@@ -209,17 +212,19 @@ func NewRuntime(cfg RuntimeConfig, handler Handler) (*Runtime, error) {
 		cfg.Logf = func(string, ...any) {}
 	}
 	return &Runtime{
-		cfg:          cfg,
-		handler:      handler,
-		client:       cfg.Client,
-		now:          cfg.Now,
-		random:       cfg.Random,
-		logf:         cfg.Logf,
-		shutdownCh:   make(chan struct{}),
-		destinations: map[string]DestinationConfig{},
-		ready:        map[string]ReadyDestination{},
-		active:       map[string]*activeTask{},
-		slotCh:       make(chan struct{}, 1),
+		cfg:            cfg,
+		handler:        handler,
+		client:         cfg.Client,
+		now:            cfg.Now,
+		random:         cfg.Random,
+		logf:           cfg.Logf,
+		shutdownCh:     make(chan struct{}),
+		destinations:   map[string]DestinationConfig{},
+		loaded:         map[string]ReadyDestination{},
+		ready:          map[string]ReadyDestination{},
+		active:         map[string]*activeTask{},
+		heartbeatBatch: maxHeartbeatBatch,
+		slotCh:         make(chan struct{}, 1),
 	}, nil
 }
 
@@ -313,7 +318,7 @@ func (r *Runtime) initialLoad(ctx context.Context) error {
 		r.setFullReload(true)
 		r.log("initial config partially applied: %v", applyErr)
 	}
-	if _, err := r.client.ReportReady(ctx, r.readyReport()); err != nil {
+	if err := r.confirmReady(ctx); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -377,7 +382,7 @@ func (r *Runtime) configLoop(ctx context.Context) {
 }
 
 func (r *Runtime) reportReady(ctx context.Context) {
-	if _, err := r.client.ReportReady(ctx, r.readyReport()); err != nil {
+	if err := r.confirmReady(ctx); err != nil {
 		if ctx.Err() != nil {
 			return
 		}
@@ -385,63 +390,96 @@ func (r *Runtime) reportReady(ctx context.Context) {
 	}
 }
 
-// applyConfigState merges a snapshot into local state and rebuilds the ready
-// set from the destinations the handler reported as loaded. Destinations that
-// are removed, disabled, or omitted from ready are not scheduled.
+func (r *Runtime) confirmReady(ctx context.Context) error {
+	report := r.readyReport()
+	reply, err := r.client.ReportReady(ctx, report)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	clear(r.ready)
+	if err != nil {
+		return err
+	}
+	if !reply.Accepted {
+		return errors.New("gateway rejected readiness")
+	}
+	for _, d := range report.Destinations {
+		if current, ok := r.loaded[d.Destination]; ok && current == d {
+			r.ready[d.Destination] = d
+		}
+	}
+	for _, name := range reply.Rejected {
+		delete(r.ready, name)
+	}
+	r.notifySlot()
+	return nil
+}
+
+// Loading a revision withdraws the previous confirmation for that destination.
+// Disabled revisions may still need a recovery scan after confirmation.
 func (r *Runtime) applyConfigState(snap ConfigSnapshot, full bool, ready []ReadyDestination) {
 	r.mu.Lock()
 	if full {
-		next := make(map[string]DestinationConfig, len(snap.Destinations))
-		for _, d := range snap.Destinations {
-			next[d.Destination] = d
-		}
-		r.destinations = next
-		for name := range r.ready {
-			if _, ok := next[name]; !ok {
-				delete(r.ready, name)
-			}
-		}
-		for _, d := range snap.Destinations {
-			delete(r.ready, d.Destination)
-		}
+		clear(r.loaded)
+		clear(r.destinations)
+	}
+	if full || snap.Revision > r.revision {
 		r.revision = snap.Revision
-	} else {
-		for _, d := range snap.Destinations {
-			r.destinations[d.Destination] = d
-			delete(r.ready, d.Destination)
-		}
-		if snap.Revision > r.revision {
-			r.revision = snap.Revision
-		}
+	}
+	for _, d := range snap.Destinations {
+		r.destinations[d.Destination] = d
+		delete(r.loaded, d.Destination)
 	}
 	for _, rd := range ready {
 		d, ok := r.destinations[rd.Destination]
-		if !ok || d.Removed || !d.Enabled {
+		if !ok || d.Removed || (!d.Enabled && r.cfg.Recover == nil) || rd.Revision <= 0 || rd.Revision != d.Revision {
 			continue
 		}
-		r.ready[rd.Destination] = rd
+		r.loaded[rd.Destination] = rd
 	}
+	r.retainConfirmedLocked()
 	r.mu.Unlock()
 	r.notifySlot()
+}
+
+// A refresh must not interrupt a takeover using the same loaded definition.
+func (r *Runtime) retainConfirmedLocked() {
+	for name, current := range r.ready {
+		if r.loaded[name] != current {
+			delete(r.ready, name)
+		}
+	}
 }
 
 func (r *Runtime) readyReport() ReadyReport {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	names := make([]string, 0, len(r.ready))
-	for name := range r.ready {
+	names := make([]string, 0, len(r.loaded))
+	for name := range r.loaded {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	dests := make([]ReadyDestination, 0, len(names))
 	for _, name := range names {
-		dests = append(dests, r.ready[name])
+		dests = append(dests, r.loaded[name])
 	}
 	return ReadyReport{InstanceID: r.cfg.InstanceID, Destinations: dests}
 }
 
 func (r *Runtime) readyList() []ReadyDestination {
-	return r.readyReport().Destinations
+	return r.confirmed(false)
+}
+
+func (r *Runtime) confirmed(recovering bool) []ReadyDestination {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var dests []ReadyDestination
+	for name, d := range r.ready {
+		if recovering || r.destinations[name].Enabled {
+			dests = append(dests, d)
+		}
+	}
+	sort.Slice(dests, func(i, j int) bool { return dests[i].Destination < dests[j].Destination })
+	return dests
 }
 
 func (r *Runtime) needFullReload() bool {
@@ -485,6 +523,7 @@ func (r *Runtime) claimLoop(ctx context.Context) {
 	b := newBackoff(r.cfg.PollBackoff, r.cfg.MaxBackoff)
 	cursors := make(map[ReadyDestination]string)
 	var pending *ClaimRequest
+	batchLimit := r.cfg.Concurrency
 	for {
 		if ctx.Err() != nil {
 			return
@@ -492,7 +531,7 @@ func (r *Runtime) claimLoop(ctx context.Context) {
 		// A lost response may hide a committed batch. Freeze the entire request until resolved.
 		if pending == nil {
 			free := r.freeSlots()
-			dests := r.readyList()
+			dests := r.confirmed(r.cfg.Recover != nil)
 			if free <= 0 || len(dests) == 0 {
 				select {
 				case <-ctx.Done():
@@ -515,10 +554,17 @@ func (r *Runtime) claimLoop(ctx context.Context) {
 					continue
 				}
 			}
+			dests = r.readyList()
+			if len(dests) == 0 {
+				if !sleepCtx(ctx, b.next(r.random)) {
+					return
+				}
+				continue
+			}
 			pending = &ClaimRequest{
 				InstanceID:   r.cfg.InstanceID,
 				RequestID:    newRequestID("claim"),
-				FreeSlots:    free,
+				FreeSlots:    min(free, batchLimit),
 				Destinations: dests,
 				WaitMs:       r.cfg.PollWait.Milliseconds(),
 			}
@@ -529,6 +575,11 @@ func (r *Runtime) claimLoop(ctx context.Context) {
 				return
 			}
 			if !Retryable(err) {
+				// v1 does not advertise the batch limit. Reduce only after
+				// explicit rejection, never after an uncertain response.
+				if IsCode(err, "capacity_exceeded") {
+					batchLimit = max(1, pending.FreeSlots/2)
+				}
 				pending = nil
 			}
 			r.log("claim failed: %v", err)
@@ -553,7 +604,7 @@ func (r *Runtime) dispatchClaimed(items []ClaimedTask, recovery bool) {
 	for _, task := range items {
 		r.mu.Lock()
 		rd, ok := r.ready[task.Destination]
-		match := ok && r.acceptRevisionLocked(rd, task.DefinitionRevision) && task.validContext(r.destinations[task.Destination].Protocol)
+		match := ok && (recovery || r.destinations[task.Destination].Enabled) && r.acceptRevisionLocked(rd, task.DefinitionRevision) && task.validContext(r.destinations[task.Destination].Protocol)
 		accepted := false
 		if match && r.inFlight < r.cfg.Concurrency {
 			r.inFlight++
@@ -871,12 +922,16 @@ func (r *Runtime) heartbeatOnce(ctx context.Context) {
 	r.mu.Unlock()
 	sort.Slice(items, func(i, j int) bool { return items[i].TaskID < items[j].TaskID })
 
-	for start := 0; start < len(items); start += maxHeartbeatBatch {
-		end := start + maxHeartbeatBatch
-		if end > len(items) {
-			end = len(items)
-		}
+	for start := 0; start < len(items); {
+		end := min(start+r.heartbeatBatch, len(items))
 		resp, err := r.client.Heartbeat(ctx, HeartbeatRequest{InstanceID: r.cfg.InstanceID, Items: items[start:end]})
+		// A batch rejection renews nothing. Retry the same prefix and
+		// keep the smaller limit for the rest of this runtime.
+		if size := end - start; size > 1 && IsCode(err, "capacity_exceeded") && !Retryable(err) {
+			r.heartbeatBatch = size / 2
+			continue
+		}
+		start = end
 		if err != nil {
 			if ctx.Err() != nil {
 				return

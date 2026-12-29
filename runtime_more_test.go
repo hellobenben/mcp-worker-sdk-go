@@ -831,10 +831,9 @@ func TestRuntimeLogfNeverLogsSecretsOrInputs(t *testing.T) {
 	})
 	var completeCalls atomic.Int32
 	gw.setComplete(func(req CompleteRequest) (int, any) {
-		completeCalls.Add(1)
-		// Keep retrying until at least one heartbeat tick has been logged so
-		// the log capture covers both retry paths.
-		if hbCalls.Load() < 2 {
+		// Heartbeats can run twice before the first completion reaches us.
+		// Exercise the completion retry in either scheduling order.
+		if completeCalls.Add(1) == 1 || hbCalls.Load() < 2 {
 			return 503, apiErrorBody("internal", "temporary", req.RequestID)
 		}
 		return 200, CompleteResponse{TaskID: req.TaskID, Confirmed: true, Released: true}
@@ -850,9 +849,10 @@ func TestRuntimeLogfNeverLogsSecretsOrInputs(t *testing.T) {
 
 	waitFor(t, 2*time.Second, func() bool {
 		recs := gw.requestsFor("/complete")
-		return len(recs) >= 2 && completeCalls.Load() == int32(len(recs)) && hbCalls.Load() >= 2
+		out := logs.String()
+		return len(recs) >= 2 && completeCalls.Load() == int32(len(recs)) && hbCalls.Load() >= 2 &&
+			strings.Contains(out, "complete retry") && strings.Contains(out, "heartbeat failed")
 	}, "task completed with retries logged")
-	time.Sleep(20 * time.Millisecond)
 	out := logs.String()
 	if out == "" {
 		t.Fatal("expected runtime logs for retried calls")

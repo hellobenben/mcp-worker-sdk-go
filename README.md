@@ -21,11 +21,15 @@ import mcpworker "github.com/hellobenben/mcp-worker-sdk-go"
 `mcpworker.NewRuntime(RuntimeConfig{Client, InstanceID, Concurrency, PollWait, PollBackoff, MaxBackoff, LeaseRenewEvery, ConfigRefreshEvery, ShutdownTimeout, Evidence, Now, Random, Logf}, handler)`，`Run(ctx)` 直到进程取消：
 
 1. 首次全量拉取配置；失败直接返回错误，不领取任务。
-2. `Handler.ApplyConfig` 构建按目的地隔离的不可变快照并返回成功加载项；`ReportReady` 只上报成功项。增量失败或断档时重新全量拉取，单个目的地失败不影响其他目的地。
+2. `Handler.ApplyConfig` 返回成功加载的当前修订。调度取本地加载与 `ReportReady` 确认的交集。服务端拒绝项停止领取和核对。配置加载失败或断档时重新全量拉取。恢复处理器可以继续加载禁用目的地，以便核对已开工的任务。只有启用的目的地可以新领。
 3. 按本机空闲量与就绪目的地领取，校验 `definitionRevision`，先 `Start` 再 `Handle`；心跳批量续租并检查取消，取消上下文传递给处理器。
 4. 结果不明时提交 `review_required`；完成后以同一请求号/内容重试 `Complete` 直至确认、明确拒绝或停机期限。
 5. `ShutdownTimeout` 内停止领取与管理作业，等待在途任务并补交结果；不发起新的业务调用。
 6. 管理作业循环：`ClaimOperation` → `Handler.Discover` → `CompleteOperation`。
+
+领取超批返回 409 capacity_exceeded。Runtime 丢弃该请求号，将本次批量减半至最少一项，并按最新空位和就绪列表重新申请。409 lease_expired、stale_generation、request_conflict、conflict 和 410 claim_expired 均停止原请求。429 backoff、500 internal 或响应不明时保留原号和全部参数，按配置上限退避。完成确认以 confirmed 为准，released 为 false 时也停止重试。
+
+批量心跳被明确拒绝为超批时，Runtime 从同一任务开始缩小批次并记住本进程的上限。恢复扫描为只读分页，每页至多 64 项，与新工作领取上限分开。
 
 ## 支持范围与恢复责任
 
