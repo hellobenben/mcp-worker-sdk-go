@@ -44,3 +44,7 @@ Client.Recoverable 按就绪目的地、修订、After 游标及 Limit 查询，
 ## Worker v1 request identity
 
 Generation jobs expose `job.Input.Context.RequestContext` after Start or a successful takeover. All four members are strings. The SDK validates the wire format before dispatch and checks presence against the configured destination protocol. HTTP, MCP and restricted @delivery tasks omit this field. Never log it or expand it into forwarded headers. A recovery handler reconciles by the original task ID and must never submit another model call.
+
+## Host observation
+
+Configure RuntimeConfig.OnReady for the initial accepted readiness report. Observe receives only an item identity, kind, generation and its optional traceContext. Return contextual values and a terminal callback. The runtime preserves the lifecycle, deadline and completion budgets. Multi-item renewal receives all item contexts via Renewal. A recovery or manual delivery links to the original source, and an operation starts independently. Neither credentials nor work inputs belong in a tracing carrier.

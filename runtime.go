@@ -89,6 +89,10 @@ type EvidenceStore interface {
 // RuntimeConfig configures a Runtime. Client, InstanceID, Concurrency and the
 // Handler are required; the remaining fields have documented defaults.
 type RuntimeConfig struct {
+	Observe Observe
+	Renewal Renewal
+	// OnReady runs once after initial configuration and readiness confirmation, before polling.
+	OnReady            func()
 	Recover            func(context.Context, Job) Outcome // opt in to reconciliation without local evidence
 	Client             *Client
 	InstanceID         string
@@ -139,6 +143,7 @@ type Runtime struct {
 }
 
 type activeTask struct {
+	scope     *scope
 	task      ClaimedTask
 	cancel    context.CancelFunc
 	progress  string
@@ -240,6 +245,9 @@ func (r *Runtime) Run(ctx context.Context) error {
 		return err
 	}
 
+	if r.cfg.OnReady != nil {
+		r.cfg.OnReady()
+	}
 	r.backgroundWG.Add(3)
 	go func() { defer r.backgroundWG.Done(); r.configLoop(ctx) }()
 	go func() { defer r.backgroundWG.Done(); r.claimLoop(ctx) }()
@@ -641,9 +649,18 @@ func (r *Runtime) taskFinished() {
 
 func (r *Runtime) runTask(task ClaimedTask, recovery bool) {
 	defer r.taskFinished()
-	taskCtx, cancelTask := context.WithCancel(r.lifeCtx)
+	kind := "task"
+	if task.Input.Tool.Name == "@delivery" {
+		kind = "delivery"
+	}
+	if recovery {
+		kind = "recovery"
+	}
+	s := r.begin(Work{Kind: kind, ID: task.TaskID, Attempt: task.Generation, Source: task.TraceContext})
+	defer s.finish()
+	taskCtx, cancelTask := context.WithCancel(s.bind(r.lifeCtx))
 	defer cancelTask()
-	at := &activeTask{task: task, cancel: cancelTask}
+	at := &activeTask{scope: s, task: task, cancel: cancelTask}
 	r.mu.Lock()
 	r.active[task.TaskID] = at
 	r.mu.Unlock()
@@ -678,6 +695,7 @@ func (r *Runtime) runTask(task ClaimedTask, recovery bool) {
 		resp, err := r.client.Start(taskCtx, startReq)
 		if err == nil {
 			if resp.Cancelled {
+				s.result = "cancelled"
 				r.log("task %s start returned cancelled; not executing", task.TaskID)
 				return
 			}
@@ -774,7 +792,7 @@ func (r *Runtime) runTask(task ClaimedTask, recovery bool) {
 
 	// 4. Persist the outcome after the upstream call.
 	if evidence != nil && phase == EvidenceNew {
-		fctx, fcancel := r.detachedCtx()
+		fctx, fcancel := r.detachedCtx(at)
 		if err := evidence.Finish(fctx, task.Destination, task.TaskID, outcome); err != nil {
 			r.log("evidence finish failed for task %s", task.TaskID)
 			outcome = Outcome{Category: categoryReviewRequired, Message: "worker result could not be persisted"}
@@ -824,10 +842,20 @@ func (r *Runtime) submitComplete(at *activeTask, outcome Outcome) {
 		if r.lifeCtx.Err() != nil || lost {
 			return
 		}
-		resp, err := r.client.Complete(r.lifeCtx, req)
+		resp, err := r.client.Complete(at.scope.bind(r.lifeCtx), req)
 		if err == nil && resp.Confirmed {
+			if at.scope != nil {
+				switch outcome.Category {
+				case categoryOK:
+					at.scope.result = "completed"
+				case categoryCancelled:
+					at.scope.result = "cancelled"
+				case categoryReviewRequired:
+					at.scope.result = "retry_scheduled"
+				}
+			}
 			if resp.Released && outcome.Category != categoryReviewRequired && r.cfg.Evidence != nil {
-				cctx, ccancel := r.detachedCtx()
+				cctx, ccancel := r.detachedCtx(at)
 				if cerr := r.cfg.Evidence.Confirm(cctx, at.task.Destination, at.task.TaskID); cerr != nil {
 					r.log("evidence confirm failed for task %s: %v", at.task.TaskID, cerr)
 				}
@@ -853,8 +881,8 @@ func (r *Runtime) submitComplete(at *activeTask, outcome Outcome) {
 	}
 }
 
-func (r *Runtime) detachedCtx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(r.lifeCtx), evidenceCallTimeout)
+func (r *Runtime) detachedCtx(at *activeTask) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(at.scope.bind(context.WithoutCancel(r.lifeCtx)), evidenceCallTimeout)
 }
 
 func completeRequestID(taskID string, generation int64) string {
@@ -907,11 +935,13 @@ func (r *Runtime) heartbeatOnce(ctx context.Context) {
 	}
 	items := make([]HeartbeatItem, 0, len(r.active))
 	generations := make(map[string]int64, len(r.active))
+	scopes := make(map[string]*scope, len(r.active))
 	for _, at := range r.active {
 		if r.cfg.Recover != nil && !at.started {
 			continue
 		}
 		generations[at.task.TaskID] = at.task.Generation
+		scopes[at.task.TaskID] = at.scope
 		items = append(items, HeartbeatItem{
 			TaskID:     at.task.TaskID,
 			Generation: at.task.Generation,
@@ -924,7 +954,7 @@ func (r *Runtime) heartbeatOnce(ctx context.Context) {
 
 	for start := 0; start < len(items); {
 		end := min(start+r.heartbeatBatch, len(items))
-		resp, err := r.client.Heartbeat(ctx, HeartbeatRequest{InstanceID: r.cfg.InstanceID, Items: items[start:end]})
+		resp, err := r.renew(ctx, items[start:end], scopes)
 		// A batch rejection renews nothing. Retry the same prefix and
 		// keep the smaller limit for the rest of this runtime.
 		if size := end - start; size > 1 && IsCode(err, "capacity_exceeded") && !Retryable(err) {
@@ -1036,7 +1066,9 @@ func (r *Runtime) operationsLoop(ctx context.Context) {
 
 func (r *Runtime) runOperation(op Operation) {
 	defer r.opsWG.Done()
-	opCtx, cancel := context.WithCancel(r.lifeCtx)
+	s := r.begin(Work{Kind: "operation", ID: op.OperationID, Attempt: 1})
+	defer s.finish()
+	opCtx, cancel := context.WithCancel(s.bind(r.lifeCtx))
 	defer cancel()
 	result := r.invokeDiscover(opCtx, op)
 	result.InstanceID = r.cfg.InstanceID
@@ -1051,8 +1083,11 @@ func (r *Runtime) runOperation(op Operation) {
 		if r.lifeCtx.Err() != nil {
 			return
 		}
-		_, err := r.client.CompleteOperation(r.lifeCtx, op.OperationID, result)
+		_, err := r.client.CompleteOperation(s.bind(r.lifeCtx), op.OperationID, result)
 		if err == nil {
+			if result.Status == "succeeded" {
+				s.result = "completed"
+			}
 			return
 		}
 		if r.lifeCtx.Err() != nil {

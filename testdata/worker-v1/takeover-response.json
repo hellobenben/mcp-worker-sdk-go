@@ -8,6 +8,7 @@
   "queueExpiresAt": "2026-12-25T10:05:00Z",
   "startedAt": "2026-12-25T10:00:01Z",
   "executionDeadlineAt": "2026-12-25T10:30:01Z",
+  "traceContext": {"traceparent":"00-11111111111111111111111111111111-2222222222222222-01","tracestate":"example=fixture"},
   "input": {
     "arguments": {"id": "42"},
     "context": {"route": "cinema", "grantId": "g1", "headers": {"X-User-Id": "u1"}},

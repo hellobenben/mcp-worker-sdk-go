@@ -126,7 +126,7 @@ func (r *Runtime) monitoredJob(task ClaimedTask, at *activeTask) Job {
 			if ctx.Err() != nil {
 				return false
 			}
-			resp, err := r.client.Heartbeat(ctx, HeartbeatRequest{InstanceID: r.cfg.InstanceID, Items: []HeartbeatItem{{TaskID: task.TaskID, Generation: task.Generation, LeaseID: task.LeaseID}}})
+			resp, err := r.client.Heartbeat(at.scope.bind(ctx), HeartbeatRequest{InstanceID: r.cfg.InstanceID, Items: []HeartbeatItem{{TaskID: task.TaskID, Generation: task.Generation, LeaseID: task.LeaseID}}})
 			if err != nil || len(resp.Results) != 1 || resp.Results[0].TaskID != task.TaskID {
 				return false
 			}

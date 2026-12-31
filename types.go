@@ -136,16 +136,17 @@ type TaskInput struct {
 
 // ClaimedTask is a task claimed by or taken over to this instance.
 type ClaimedTask struct {
-	TaskID              string     `json:"taskId"`
-	Destination         string     `json:"destination"`
-	Generation          int64      `json:"generation"`
-	LeaseID             string     `json:"leaseId"`
-	LeaseExpiresAt      time.Time  `json:"leaseExpiresAt"`
-	DefinitionRevision  int64      `json:"definitionRevision"`
-	QueueExpiresAt      time.Time  `json:"queueExpiresAt"`
-	ExecutionDeadlineAt time.Time  `json:"executionDeadlineAt"`
-	StartedAt           *time.Time `json:"startedAt,omitempty"`
-	Input               TaskInput  `json:"input"`
+	TraceContext        *TraceContext `json:"traceContext,omitempty"`
+	TaskID              string        `json:"taskId"`
+	Destination         string        `json:"destination"`
+	Generation          int64         `json:"generation"`
+	LeaseID             string        `json:"leaseId"`
+	LeaseExpiresAt      time.Time     `json:"leaseExpiresAt"`
+	DefinitionRevision  int64         `json:"definitionRevision"`
+	QueueExpiresAt      time.Time     `json:"queueExpiresAt"`
+	ExecutionDeadlineAt time.Time     `json:"executionDeadlineAt"`
+	StartedAt           *time.Time    `json:"startedAt,omitempty"`
+	Input               TaskInput     `json:"input"`
 }
 
 // StartRequest is the POST /start request body.
